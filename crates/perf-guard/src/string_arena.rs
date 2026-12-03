@@ -38,10 +38,18 @@ impl SymId {
     pub const fn as_u32(self) -> u32 {
         self.0.get()
     }
+
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct StrSpan {
     off: u32,
     len: u32,
@@ -52,6 +60,7 @@ const _: () = assert!(core::mem::size_of::<StrSpan>() == 8);
 /// Contiguous, drop-freed string interner for interpreter identifiers
 /// (namespaces, commands, classes, methods, variable names).
 #[repr(C, align(64))]
+#[derive(Debug)]
 pub struct StringArena {
     bytes: Vec<u8>,
     spans: Vec<StrSpan>,
