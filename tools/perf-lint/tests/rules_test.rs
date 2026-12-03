@@ -763,23 +763,46 @@ fn perf012_extra_cold_callees_exempt_sink_arguments() {
 }
 
 #[test]
-fn suppression_marker_seen_up_to_three_lines_above() {
-    // Stacked expect comments of different rules above one site.
+fn suppression_marker_covers_contiguous_comment_block_above() {
+    // Markers apply to the contiguous comment block directly above the
+    // flagged line: stacked markers of different rules each suppress their
+    // own rule, a marker two lines up still applies when the intermediate
+    // line is a comment — but a marker never reaches PAST a code line to
+    // suppress the unmarked neighbour below it.
     let src = r#"
         struct S {
             a: Rc<str>,
-            // perf-lint:expect(PERF004, reason = "outer rule first")
-            // perf-lint:expect(PERF001, reason = "inner rule second")
-            b: Rc<Vec<String>>,
-            // unrelated line between marker and site
+            // perf-lint:expect(PERF001, reason = "stacked first")
+            // perf-lint:expect(PERF002, reason = "stacked second")
+            b: Rc<str>,
+            // unrelated comment between marker and site
             // perf-lint:expect(PERF002, reason = "two lines of padding above")
             c: Rc<Vec<u32>>,
         }
     "#;
     let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("parse");
-    let real = diags.iter().filter(|d| !d.rule.ends_with("-SUPPRESSED")).count();
-    assert_eq!(real, 0, "stacked + 2-line-above markers must suppress, got {diags:?}");
+    // `a` has no marker in its comment block — a real finding, not suppressed.
+    let real_perf001 = diags.iter().filter(|d| d.rule == "PERF001").count();
+    assert_eq!(real_perf001, 1, "unmarked site must stay real, got {diags:?}");
+    // `b`'s stacked block names PERF001 → suppressed under PERF001-SUPPRESSED.
     assert_eq!(diags.iter().filter(|d| d.rule == "PERF001-SUPPRESSED").count(), 1);
+    // `c`'s marker sits two lines above with only a comment in between.
     assert_eq!(diags.iter().filter(|d| d.rule == "PERF002-SUPPRESSED").count(), 1);
-    assert_eq!(diags.iter().filter(|d| d.rule == "PERF004-SUPPRESSED").count(), 1);
+}
+
+#[test]
+fn suppression_marker_does_not_bleed_past_code_line() {
+    // The marker above `a` must NOT suppress `b`, which has no marker of its
+    // own — a bare N-lines-above window bled here and silently deflated the
+    // ratchet baseline (the 224fa5c regression this replaces).
+    let src = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "only for a")
+            a: Rc<str>,
+            b: Rc<str>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("parse");
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001-SUPPRESSED").count(), 1);
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001").count(), 1, "b has no marker — must stay real, got {diags:?}");
 }

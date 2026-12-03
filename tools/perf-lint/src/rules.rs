@@ -186,15 +186,35 @@ impl<'a> PerfVisitor<'a> {
         if line == 0 {
             return None;
         }
-        // Support the marker on the flagged line itself or up to three lines
-        // above it — stacked `perf-lint:expect` comments of different rules on
-        // one site are a real pattern (each rule names its own line).
-        for offset in 1..=3 {
-            if offset > line {
-                break;
-            }
-            if let Some(reason) = check_line(line - offset) {
-                return Some(reason);
+        // The marker lives on the flagged line itself (trailing comment) or
+        // in the contiguous comment block immediately above it (the site's
+        // own leading comment lines): walk up over comment-only lines and
+        // stop at the first code line. This supports stacked
+        // `perf-lint:expect` comments of different rules on one site while
+        // preventing a marker for site X from suppressing the unrelated site
+        // Y a couple of lines below it (a bare "within N lines above" window
+        // bleeds across dense struct fields — each marker would also
+        // suppress the neighbours, silently deflating the ratchet baseline).
+        // `lines` is 0-based: the flagged line's own index is `line - 1`.
+        if let Some(reason) = check_line(line - 1) {
+            return Some(reason);
+        }
+        if line >= 2 {
+            let mut idx = line - 2; // 0-based index of the line directly above
+            loop {
+                let Some(text) = self.lines.get(idx) else {
+                    break;
+                };
+                if !text.trim_start().starts_with("//") {
+                    break;
+                }
+                if let Some(reason) = check_line(idx) {
+                    return Some(reason);
+                }
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
             }
         }
         None
