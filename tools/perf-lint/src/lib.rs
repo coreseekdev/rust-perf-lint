@@ -296,11 +296,18 @@ pub fn lint_paths(
     let files = collect_rs_files(roots);
     let mut all = Vec::new();
     for path in files {
-        if !include_tests
-            && path
-                .components()
-                .any(|c| c.as_os_str() == "tests" || c.as_os_str() == "benches")
-        {
+        // Non-shipping code stays out of the gate, same convention as the L1
+        // clippy pass scanning `--lib`: unit/integration test trees, benches,
+        // illustrative examples, and build scripts never run in production.
+        let is_nonshipping = path
+            .components()
+            .any(|c| {
+                c.as_os_str() == "tests"
+                    || c.as_os_str() == "benches"
+                    || c.as_os_str() == "examples"
+            })
+            || path.file_name().is_some_and(|f| f == "build.rs");
+        if !include_tests && is_nonshipping {
             continue;
         }
         let source = fs::read_to_string(&path)
