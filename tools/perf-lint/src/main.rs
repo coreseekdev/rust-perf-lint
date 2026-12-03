@@ -1,0 +1,355 @@
+use perf_lint::{lint_paths, Baseline, Diagnostic, ProjectConfig, Tier};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Report,
+    Enforce,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TierArg {
+    Strict,
+    Relaxed,
+    All,
+}
+
+fn usage() -> &'static str {
+    "Usage: perf-lint [OPTIONS]
+Options:
+  --workspace <DIR>                 Host workspace root (default: current directory)
+  --config <FILE>                   Path to perf-lint.toml (default: <workspace>/perf-lint.toml if present)
+  --tier strict|relaxed|all         Crate tier to scan (default: strict)
+  --paths <PATH...>                 Scan explicit file/dir paths (uses --tier strict|relaxed)
+  --mode report|enforce             report exits 0; enforce exits 1 on violations (default: enforce)
+  --format text|json                Output format (default: text)
+  --include-tests                   Also scan #[cfg(test)] modules and tests/ dirs
+  --baseline <FILE>                 Ratchet mode: only fail on regressions above baseline counts
+  --write-baseline <FILE>           Write current counts to baseline JSON (for future freeze)
+  --print-clippy-packages strict|relaxed  Print configured Clippy package names (one per line)
+  -h, --help                        Show this help"
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut workspace = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut config_path: Option<PathBuf> = None;
+    let mut tier_arg = TierArg::Strict;
+    let mut explicit_paths: Vec<PathBuf> = Vec::new();
+    let mut mode = Mode::Enforce;
+    let mut format = Format::Text;
+    let mut include_tests = false;
+    let mut baseline_path: Option<PathBuf> = None;
+    let mut write_baseline_path: Option<PathBuf> = None;
+    let mut print_clippy_pkgs: Option<Tier> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            "--workspace" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --workspace requires a path");
+                    return ExitCode::from(2);
+                }
+                workspace = PathBuf::from(&args[i]);
+            }
+            "--config" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --config requires a file path");
+                    return ExitCode::from(2);
+                }
+                config_path = Some(PathBuf::from(&args[i]));
+            }
+            "--tier" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --tier requires strict|relaxed|all");
+                    return ExitCode::from(2);
+                }
+                tier_arg = match args[i].as_str() {
+                    "strict" => TierArg::Strict,
+                    "relaxed" => TierArg::Relaxed,
+                    "all" => TierArg::All,
+                    other => {
+                        eprintln!("error: unknown --tier '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--paths" => {
+                i += 1;
+                while i < args.len() && !args[i].starts_with("--") {
+                    explicit_paths.push(PathBuf::from(&args[i]));
+                    i += 1;
+                }
+                continue;
+            }
+            "--mode" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --mode requires report|enforce");
+                    return ExitCode::from(2);
+                }
+                mode = match args[i].as_str() {
+                    "report" => Mode::Report,
+                    "enforce" => Mode::Enforce,
+                    other => {
+                        eprintln!("error: unknown --mode '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--format" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --format requires text|json");
+                    return ExitCode::from(2);
+                }
+                format = match args[i].as_str() {
+                    "text" => Format::Text,
+                    "json" => Format::Json,
+                    other => {
+                        eprintln!("error: unknown --format '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            "--include-tests" => include_tests = true,
+            "--baseline" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --baseline requires a file path");
+                    return ExitCode::from(2);
+                }
+                baseline_path = Some(PathBuf::from(&args[i]));
+            }
+            "--write-baseline" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-baseline requires a file path");
+                    return ExitCode::from(2);
+                }
+                write_baseline_path = Some(PathBuf::from(&args[i]));
+            }
+            "--print-clippy-packages" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --print-clippy-packages requires strict|relaxed");
+                    return ExitCode::from(2);
+                }
+                print_clippy_pkgs = match args[i].as_str() {
+                    "strict" => Some(Tier::Strict),
+                    "relaxed" => Some(Tier::Relaxed),
+                    other => {
+                        eprintln!("error: unknown tier '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
+            other => {
+                eprintln!("error: unknown option '{other}'\n{}", usage());
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_cfg_path = config_path.or_else(|| {
+        let candidate = workspace.join("perf-lint.toml");
+        candidate.is_file().then_some(candidate)
+    });
+
+    let cfg = match resolved_cfg_path {
+        Some(ref p) => match ProjectConfig::load(p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("perf-lint error: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => ProjectConfig::default(),
+    };
+
+    if let Some(t) = print_clippy_pkgs {
+        let pkgs = match t {
+            Tier::Strict => &cfg.clippy.strict_packages,
+            Tier::Relaxed => &cfg.clippy.relaxed_packages,
+        };
+        for p in pkgs {
+            println!("{p}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut all_diags: Vec<Diagnostic> = Vec::new();
+    let scan_result: Result<(), String> = (|| {
+        if !explicit_paths.is_empty() {
+            let t = match tier_arg {
+                TierArg::Relaxed => Tier::Relaxed,
+                TierArg::Strict | TierArg::All => Tier::Strict,
+            };
+            all_diags.extend(lint_paths(
+                &workspace,
+                &explicit_paths,
+                t,
+                include_tests,
+                &cfg.rules,
+            )?);
+        } else {
+            if matches!(tier_arg, TierArg::Strict | TierArg::All) {
+                let roots: Vec<PathBuf> = if !cfg.tiers.strict.is_empty() {
+                    cfg.tiers.strict.iter().map(|p| workspace.join(p)).collect()
+                } else {
+                    // Fallback for repos without perf-lint.toml: scan src/ and crates/.
+                    ["src", "crates"]
+                        .iter()
+                        .map(|p| workspace.join(p))
+                        .filter(|p| p.exists())
+                        .collect()
+                };
+                all_diags.extend(lint_paths(
+                    &workspace,
+                    &roots,
+                    Tier::Strict,
+                    include_tests,
+                    &cfg.rules,
+                )?);
+            }
+            if matches!(tier_arg, TierArg::Relaxed | TierArg::All) && !cfg.tiers.relaxed.is_empty()
+            {
+                let roots: Vec<PathBuf> = cfg
+                    .tiers
+                    .relaxed
+                    .iter()
+                    .map(|p| workspace.join(p))
+                    .collect();
+                all_diags.extend(lint_paths(
+                    &workspace,
+                    &roots,
+                    Tier::Relaxed,
+                    include_tests,
+                    &cfg.rules,
+                )?);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = scan_result {
+        eprintln!("perf-lint error: {err}");
+        return ExitCode::from(2);
+    }
+
+    if let Some(out_path) = write_baseline_path {
+        let base = Baseline::from_diagnostics(&all_diags);
+        let json = serde_json::to_string_pretty(&base).expect("serialize baseline");
+        if let Err(e) = fs::write(&out_path, json) {
+            eprintln!("failed to write baseline {}: {e}", out_path.display());
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "wrote baseline ({} total findings) to {}",
+            all_diags.len(),
+            out_path.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let effective_diags = if let Some(base_path) = baseline_path {
+        let raw = match fs::read_to_string(&base_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("failed to read baseline {}: {e}", base_path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let base: Baseline = match serde_json::from_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to parse baseline {}: {e}", base_path.display());
+                return ExitCode::from(2);
+            }
+        };
+        base.filter_regressions(&all_diags)
+    } else {
+        all_diags
+    };
+
+    let out = io::stdout();
+    let mut handle = out.lock();
+    let write_res = match format {
+        Format::Json => writeln!(
+            handle,
+            "{}",
+            serde_json::to_string_pretty(&effective_diags).expect("serialize diagnostics")
+        ),
+        Format::Text => print_text_report(&mut handle, &effective_diags),
+    };
+    if let Err(e) = write_res {
+        if e.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("perf-lint write error: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    if mode == Mode::Enforce && !effective_diags.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_text_report(w: &mut impl Write, diags: &[Diagnostic]) -> io::Result<()> {
+    if diags.is_empty() {
+        writeln!(w, "perf-lint: 0 violations")?;
+        return Ok(());
+    }
+
+    let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut by_crate: BTreeMap<&str, usize> = BTreeMap::new();
+    for d in diags {
+        *by_rule.entry(&d.rule).or_insert(0) += 1;
+        let mut parts = d.file.split('/');
+        let first = parts.next().unwrap_or("");
+        let second = parts.next().unwrap_or("");
+        let key = if first == "crates" && !second.is_empty() {
+            second
+        } else {
+            first
+        };
+        *by_crate.entry(key).or_insert(0) += 1;
+    }
+
+    writeln!(w, "=== perf-lint summary: {} violations ===", diags.len())?;
+    writeln!(w, "By rule:")?;
+    for (rule, cnt) in &by_rule {
+        writeln!(w, "  {rule:<10} {cnt:>5}")?;
+    }
+    writeln!(w, "By crate:")?;
+    for (krate, cnt) in &by_crate {
+        writeln!(w, "  {krate:<24} {cnt:>5}")?;
+    }
+    writeln!(w)?;
+    for d in diags {
+        writeln!(w, "{}:{}: [{}] {}", d.file, d.line, d.rule, d.message)?;
+        writeln!(w, "  help: {}", d.help)?;
+    }
+    Ok(())
+}

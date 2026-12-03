@@ -1,0 +1,9 @@
+[package]
+name = "perf-guard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/coreseekdev/rust-perf-lint"
+description = "Zero-dependency no_std performance layout assertions (cache-line, stack-size) and leak-free Arena primitives"
+# Intentionally self-contained (no *.workspace = true) so any host Cargo workspace
+# can depend on `perf-guard` via `path = "tools/rust-perf-lint/crates/perf-guard"` cleanly.

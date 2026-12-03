@@ -1,0 +1,69 @@
+//! Project configuration (`perf-lint.toml`) for host Rust workspaces.
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+
+pub const DEFAULT_INLINE_ALWAYS_MAX_LINES: usize = 25;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectConfig {
+    #[serde(default)]
+    pub tiers: TiersConfig,
+    #[serde(default)]
+    pub clippy: ClippyConfig,
+    #[serde(default)]
+    pub rules: RulesConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TiersConfig {
+    /// Workspace-relative directories subject to strict AST rules.
+    #[serde(default)]
+    pub strict: Vec<String>,
+    /// Workspace-relative directories subject to relaxed AST rules.
+    #[serde(default)]
+    pub relaxed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClippyConfig {
+    /// Cargo package names (`-p <name>`) linted with `config/strict/clippy.toml`.
+    #[serde(default)]
+    pub strict_packages: Vec<String>,
+    /// Cargo package names (`-p <name>`) linted with `config/relaxed/clippy.toml`.
+    #[serde(default)]
+    pub relaxed_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesConfig {
+    /// Additional project-specific small scalar/handle type names flagged inside `Box<T>` (PERF005).
+    #[serde(default)]
+    pub extra_small_types: Vec<String>,
+    /// Maximum function body line count allowed with `#[inline(always)]` (PERF018).
+    #[serde(default = "default_inline_always_max_lines")]
+    pub inline_always_max_lines: usize,
+}
+
+fn default_inline_always_max_lines() -> usize {
+    DEFAULT_INLINE_ALWAYS_MAX_LINES
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            extra_small_types: Vec::new(),
+            inline_always_max_lines: DEFAULT_INLINE_ALWAYS_MAX_LINES,
+        }
+    }
+}
+
+impl ProjectConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+        toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse config {}: {e}", path.display()))
+    }
+}
