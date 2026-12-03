@@ -436,15 +436,39 @@ impl<'a> PerfVisitor<'a> {
         }
         let line = tp.span().start().line;
 
-        // PERF007: explicit std::collections::{HashMap, HashSet, LinkedList}
+        // PERF007: explicit std::collections::{HashMap, HashSet, LinkedList}.
+        // Allow zero-dep custom-hasher aliases such as
+        // `std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>` and
+        // `std::collections::HashSet<K, BuildHasherDefault<FxHasher>>` — those
+        // explicitly replace SipHash 1-3 (only reject when the hasher arg is
+        // omitted or explicitly `RandomState`).
         if is_std_collections_path(&tp.path) {
             if matches!(outer.as_str(), "HashMap" | "HashSet") && self.tier == Tier::Strict {
-                self.emit(
-                    line,
-                    "PERF007",
-                    format!("`std::collections::{outer}` uses slow SipHash 1-3"),
-                    "use `FxHashMap`/`FxHashSet` or `hashbrown` with a fast hasher",
-                );
+                let has_custom_hasher = match &seg.arguments {
+                    PathArguments::AngleBracketed(args) => {
+                        let targs: Vec<&Type> = args
+                            .args
+                            .iter()
+                            .filter_map(|a| match a {
+                                GenericArgument::Type(t) => Some(t),
+                                _ => None,
+                            })
+                            .collect();
+                        let hasher_idx = if outer == "HashMap" { 2 } else { 1 };
+                        targs
+                            .get(hasher_idx)
+                            .is_some_and(|h| !is_random_state_type(h))
+                    }
+                    _ => false,
+                };
+                if !has_custom_hasher {
+                    self.emit(
+                        line,
+                        "PERF007",
+                        format!("`std::collections::{outer}` uses slow SipHash 1-3"),
+                        "use `FxHashMap`/`FxHashSet` or `hashbrown` with a fast hasher",
+                    );
+                }
             } else if outer == "LinkedList" {
                 self.emit(
                     line,
@@ -1146,6 +1170,16 @@ fn record_import_rename(
 fn is_std_collections_path(path: &Path) -> bool {
     let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
     segs.len() >= 3 && segs[segs.len() - 3] == "std" && segs[segs.len() - 2] == "collections"
+}
+
+fn is_random_state_type(ty: &Type) -> bool {
+    let Type::Path(tp) = ty else {
+        return false;
+    };
+    tp.path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "RandomState")
 }
 
 fn is_dyn_trait_wrapper(ty: &Type) -> bool {

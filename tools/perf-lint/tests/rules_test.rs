@@ -206,6 +206,24 @@ fn catches_perf007_siphash_and_linked_list() {
 }
 
 #[test]
+fn perf007_allows_custom_non_random_state_hasher() {
+    let src = r#"
+        use core::hash::BuildHasherDefault;
+        struct FxHasher;
+        pub type FxMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
+        pub type FxSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
+        pub type BadMap<K, V> = std::collections::HashMap<K, V, std::collections::hash_map::RandomState>;
+        pub type BadSet<K> = std::collections::HashSet<K, std::hash::RandomState>;
+    "#;
+    let rules = rules_of(src, Tier::Strict);
+    assert_eq!(
+        rules.iter().filter(|r| r.as_str() == "PERF007").count(),
+        2,
+        "custom FxHasher aliases must pass; explicit RandomState must still fail: {rules:?}"
+    );
+}
+
+#[test]
 fn catches_perf008_leaks_and_forget() {
     let src = r#"
         fn bad(s: String, v: Vec<u8>) {
