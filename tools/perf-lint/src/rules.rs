@@ -162,15 +162,15 @@ impl<'a> PerfVisitor<'a> {
                     text.find("rtcl-lint:expect(")
                         .map(|pos| &text[pos + "rtcl-lint:expect(".len()..])
                 })?;
-            let close = marker.find(')')?;
-            let inner = &marker[..close];
-            // Must name the exact rule AND provide a non-empty `reason = "..."`.
-            let has_rule = inner.split(',').next().is_some_and(|r| r.trim() == rule);
+            // Rule names never contain commas and always lead the marker;
+            // the reason is the quoted string after `reason = "` — located
+            // independently of any `)` inside the reason text.
+            let has_rule = marker.split(',').next().is_some_and(|r| r.trim() == rule);
             if !has_rule {
                 return None;
             }
-            let pos = inner.find("reason = \"")?;
-            let tail = &inner[pos + "reason = \"".len()..];
+            let pos = marker.find("reason = \"")?;
+            let tail = &marker[pos + "reason = \"".len()..];
             let reason = tail.split('"').next().unwrap_or("");
             if reason.is_empty() {
                 return None;
