@@ -1,6 +1,16 @@
 # rust-perf-lint
 
-Shared high-performance Rust lint rules, AST checker, compile-time cache-line/stack layout guards, and zero-leak Arena primitives for `coreseekdev` Rust workspaces (VMs, compilers, parsers, rendering/inference engines).
+**公用 Rust 程序优化工具仓库**（shared Rust performance toolbox for `coreseekdev`
+workspaces — VMs, compilers, parsers, rendering/inference engines, and any Rust
+binary that wants its allocation and hot-path story told）:
+
+| Layer | Component | Purpose |
+|---|---|---|
+| **L1** | `config/{strict,relaxed}/clippy.toml` + `config/workspace-lints.toml` | Native Clippy enforcement: bans `Rc`/`Arc`/`RefCell`/SipHash `HashMap`/`LinkedList`/`Box::leak`/`BufRead::lines`/`dbg!`/`eprintln!`, enforces `result_large_err` (64B), `assigning_clones`, `trivially_copy_pass_by_ref` (16B), `format_push_string`, `redundant_clone`, `vec_box`, and `#[expect(..., reason = "...")]` anti-bypass. |
+| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF019` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted (plus an auditable suppression index), and the gate checks config scope/tamper. Built-in ratchet baseline engine. |
+| **L3** | `crates/perf-guard` (`#![no_std]` + `alloc`, 0 deps) | Compile-time `assert_cache_line_aligned!`, `assert_cache_line_packed!`, `assert_stack_object!`, `CacheLineAligned<T>`, and drop-freed `DenseArena<T>`, `PoolArena<T>`, `StringArena` (4-byte `SymId` / `Handle<T>`). |
+| **L4** | `scripts/type-size-audit.sh` | Nightly `-Zprint-type-sizes` Top-N size, cache-line count, and padding audit. |
+| **L5** | `scripts/flamegraph.sh` + `crates/alloc-probe` + `docs/PROFILING.md` | Profiling: CPU flamegraph harness (perf → gdb SIGABRT adaptive channels, generic command), drop-in counting global allocator (alloc/dealloc/realloc counts+bytes, live/peak, size-bucket histogram, section deltas), jemalloc heap-profiling recipe. |
 
 ## What's Inside
 

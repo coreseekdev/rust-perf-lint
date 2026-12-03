@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/perf-guard",
+    "crates/alloc-probe",
     "tools/perf-lint",
 ]
 
