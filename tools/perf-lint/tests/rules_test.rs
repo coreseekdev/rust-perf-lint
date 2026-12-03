@@ -735,3 +735,29 @@ fn scope_check_requires_every_member_classified() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn perf012_extra_cold_callees_exempt_sink_arguments() {
+    let src = r#"
+        fn bad(m: &FxHashMap<String, u32>, k: &str) {
+            for i in 0..3 {
+                let _ = format!("hot {}", i);
+                report_sink(m, &format!("sink {}", i));
+            }
+        }
+        fn report_sink(_: &FxHashMap<String, u32>, _: &str) {}
+    "#;
+    let no_cfg = lint_source("fixture.rs", src, Tier::Strict, false).unwrap();
+    assert_eq!(no_cfg.iter().filter(|d| d.rule == "PERF012").count(), 2);
+
+    let cfg = RulesConfig {
+        extra_cold_callees: vec!["report_sink".to_string()],
+        ..RulesConfig::default()
+    };
+    let with_cfg = lint_source_with_rules("fixture.rs", src, Tier::Strict, false, &cfg).unwrap();
+    assert_eq!(
+        with_cfg.iter().filter(|d| d.rule == "PERF012").count(),
+        1,
+        "only the non-sink format! remains, got {with_cfg:?}"
+    );
+}

@@ -127,6 +127,7 @@ pub fn check_file(
         in_fn_sig: false,
         loop_depth: 0,
         in_cold_err: false,
+        cold_sink_depth: 0,
         diagnostics: Vec::new(),
     };
     visitor.visit_file(ast);
@@ -145,6 +146,10 @@ struct PerfVisitor<'a> {
     in_fn_sig: bool,
     loop_depth: usize,
     in_cold_err: bool,
+    /// >0 while visiting arguments of a configured cold sink callee
+    /// (`rules_cfg.extra_cold_callees`) — format!/println! inside these
+    /// arguments is a once-per-exit construction, not a hot-loop one.
+    cold_sink_depth: usize,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -790,7 +795,11 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
                             "lock stdout/stderr once before the loop (`let mut out = BufWriter::new(io::stdout().lock());`) and use `writeln!(out, ...)`",
                         );
                     }
-                    "format" if self.tier == Tier::Strict && !self.in_cold_err => {
+                    "format"
+                        if self.tier == Tier::Strict
+                            && !self.in_cold_err
+                            && self.cold_sink_depth == 0 =>
+                    {
                         self.emit(
                             line,
                             "PERF012",
@@ -807,12 +816,21 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
 
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
         let mut enters_cold_err = false;
+        let mut enters_cold_sink = false;
         if let Expr::Path(ExprPath { path, .. }) = node.func.as_ref() {
             let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
             let line = path.span().start().line;
             if let Some(last) = segs.last() {
                 if last == "Err" || (segs.len() >= 2 && segs[segs.len() - 2] == "Error") {
                     enters_cold_err = true;
+                }
+                if self
+                    .rules_cfg
+                    .extra_cold_callees
+                    .iter()
+                    .any(|c| c == last.as_str())
+                {
+                    enters_cold_sink = true;
                 }
             }
             let tail2 = if segs.len() >= 2 {
@@ -867,7 +885,12 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
         if enters_cold_err {
             self.in_cold_err = true;
         }
+        let prev_sink = self.cold_sink_depth;
+        if enters_cold_sink {
+            self.cold_sink_depth += 1;
+        }
         visit::visit_expr_call(self, node);
+        self.cold_sink_depth = prev_sink;
         self.in_cold_err = prev_cold;
     }
 

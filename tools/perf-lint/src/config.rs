@@ -50,6 +50,14 @@ pub struct RulesConfig {
     /// Maximum function body line count allowed with `#[inline(always)]` (PERF018).
     #[serde(default = "default_inline_always_max_lines")]
     pub inline_always_max_lines: usize,
+    /// Callee names whose arguments are cold sinks for PERF012 (loop-hot
+    /// format!/println! exemption). The built-in exemptions cover `Err(...)`
+    /// and `#[cold]` functions; this extends the same semantics to named
+    /// error-reporting sinks (e.g. `set_error_code(interp, &format!(...))`
+    /// followed by `Err(...)` — the allocation fires once before the loop
+    /// exits).
+    #[serde(default)]
+    pub extra_cold_callees: Vec<String>,
 }
 
 fn default_inline_always_max_lines() -> usize {
@@ -61,6 +69,7 @@ impl Default for RulesConfig {
         Self {
             extra_small_types: Vec::new(),
             inline_always_max_lines: DEFAULT_INLINE_ALWAYS_MAX_LINES,
+            extra_cold_callees: Vec::new(),
         }
     }
 }
