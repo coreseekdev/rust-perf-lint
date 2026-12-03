@@ -93,7 +93,9 @@ check_tool_integrity() {
     local pin_cfg="${CONFIG:-$WORKSPACE/perf-lint.toml}"
     if [[ -f "$pin_cfg" ]]; then
         local pin head
-        pin="$(grep -E '^[[:space:]]*pin[[:space:]]*=' "$pin_cfg" 2>/dev/null | head -1 | sed 's/^[^=]*=[[:space:]]*"\{0,1\}//; s/"\{0,1\}[[:space:]]*$//')"
+        # `|| true` guards pipefail: grep exits 1 on "no pin line", which is
+        # the normal case and must not trip `set -e` under `local pin=...`.
+        pin="$(grep -E '^[[:space:]]*pin[[:space:]]*=' "$pin_cfg" 2>/dev/null | head -1 | sed 's/^[^=]*=[[:space:]]*"\{0,1\}//; s/"\{0,1\}[[:space:]]*$//' || true)"
         head="$(git -C "$LINT_ROOT" rev-parse HEAD 2>/dev/null || true)"
         if [[ -n "$pin" && -n "$head" && "$head" != "$pin"* ]]; then
             if [[ $ALLOW_TOOL_BUMP -eq 0 ]]; then
