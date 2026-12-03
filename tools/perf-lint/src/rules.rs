@@ -316,6 +316,11 @@ impl<'a> PerfVisitor<'a> {
         let Some(ident) = last_ident(&inner.path) else {
             return;
         };
+        // Passing `&mut Vec<T>` / `&mut String` as a reusable output buffer is a
+        // recommended Rust performance practice (avoids allocating a fresh return buffer).
+        if tr.mutability.is_some() && matches!(ident.as_str(), "Vec" | "String") {
+            return;
+        }
         if matches!(ident.as_str(), "Rc" | "Arc" | "Box" | "String" | "Vec") {
             let line = tr.span().start().line;
             self.emit(

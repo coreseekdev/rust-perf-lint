@@ -137,6 +137,10 @@ fn catches_perf009_ref_to_smart_pointer_in_sig() {
         fn bad(a: &Rc<u32>, b: &String, c: &Vec<u8>) -> &Box<u32> {
             todo!()
         }
+        // Reusable mutable output buffers `&mut Vec<T>` / `&mut String` are good practice.
+        fn ok_out_bufs(out: &mut Vec<u8>, buf: &mut String) {
+            let _ = (out, buf);
+        }
     "#;
     let rules = rules_of(src, Tier::Strict);
     assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF009").count(), 4);
