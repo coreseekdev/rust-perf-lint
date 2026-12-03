@@ -146,9 +146,9 @@ struct PerfVisitor<'a> {
     in_fn_sig: bool,
     loop_depth: usize,
     in_cold_err: bool,
-    /// >0 while visiting arguments of a configured cold sink callee
-    /// (`rules_cfg.extra_cold_callees`) — format!/println! inside these
-    /// arguments is a once-per-exit construction, not a hot-loop one.
+    /// Greater than zero while visiting arguments of a configured cold sink
+    /// callee (`rules_cfg.extra_cold_callees`) — format!/println! inside
+    /// these arguments is a once-per-exit construction, not a hot-loop one.
     cold_sink_depth: usize,
     diagnostics: Vec<Diagnostic>,
 }
