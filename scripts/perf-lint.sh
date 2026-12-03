@@ -142,10 +142,35 @@ check_policy_drift() {
         [[ -z "$f" ]] && continue
         # Only edits to policies that already existed at the merge-base count
         # as drift; the first introduction of a policy file is a feature.
-        if git -C "$WORKSPACE" cat-file -e "$base:$f" 2>/dev/null \
-            && ! git -C "$WORKSPACE" diff --quiet "$base" -- "$f" 2>/dev/null; then
-            changed+=("$f")
+        if ! git -C "$WORKSPACE" cat-file -e "$base:$f" 2>/dev/null; then
+            continue
         fi
+        if git -C "$WORKSPACE" diff --quiet "$base" -- "$f" 2>/dev/null; then
+            continue
+        fi
+        # Ratchet artifacts get the monotone-decrease auto-pass: a change that
+        # only pays debt down (pointwise non-increasing counts) is progress,
+        # not policy. Anything else (counts raised, new keys with debt) still
+        # requires an explicit ack.
+        case "$f" in
+            perf-lint-baseline.json|perf-lint-suppressions.json)
+                local tmpold verdict
+                tmpold="$(mktemp)"
+                git -C "$WORKSPACE" show "$base:$f" > "$tmpold" 2>/dev/null || { rm -f "$tmpold"; changed+=("$f"); continue; }
+                verdict="$(cargo run -q --manifest-path "$LINT_ROOT/Cargo.toml" -p perf-lint "${OFFLINE_FLAG[@]}" -- \
+                    --policy-decrease "$tmpold" "$WORKSPACE/$f" 2>/dev/null || true)"
+                rm -f "$tmpold"
+                if grep -q 'POLICY-DECREASE: yes' <<<"$verdict"; then
+                    echo "[GATE] note: $f strict monotone decrease auto-passed (${verdict#POLICY-DECREASE: })"
+                else
+                    echo "[GATE] $f changed without monotone decrease ($verdict)" >&2
+                    changed+=("$f")
+                fi
+                ;;
+            *)
+                changed+=("$f")
+                ;;
+        esac
     done
     if [[ ${#changed[@]} -gt 0 && $ALLOW_POLICY_EDIT -eq 0 ]]; then
         echo "[GATE] ERROR: lint policy file(s) changed vs $base: ${changed[*]}" >&2
@@ -331,6 +356,12 @@ cargo test --manifest-path "$LINT_ROOT/Cargo.toml" -p perf-guard "${OFFLINE_FLAG
 L2_COMMON=(--workspace "$WORKSPACE")
 if [[ -n "$CONFIG" ]]; then
     L2_COMMON+=(--config "$CONFIG")
+fi
+# Suppression index (audited registry of perf-lint:expect sites): when the
+# host keeps one, every L2 pass cross-checks it — stale entries (violation
+# gone, comment lingers) and unindexed new suppressions fail enforce mode.
+if [[ -f "$WORKSPACE/perf-lint-suppressions.json" ]]; then
+    L2_COMMON+=(--suppressions "$WORKSPACE/perf-lint-suppressions.json")
 fi
 
 echo "=== [L2] AST Performance Lint (perf-lint --tier $TIER --mode $MODE) ==="

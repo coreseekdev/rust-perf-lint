@@ -67,14 +67,20 @@ Shared high-performance Rust lint rules, AST checker, compile-time cache-line/st
      alias definition itself).
    - **Accounted suppressions**: `perf-lint:expect(RULE, reason = "...")` shows
      up as `<RULE>-SUPPRESSED` in every report and is held by the ratchet
-     baseline — new suppressions beyond baseline fail the gate.
+     baseline — new suppressions beyond baseline fail the gate. An optional
+     suppression index (`perf-lint-suppressions.json`, `--suppressions`) audits
+     every entry: stale entries (violation fixed while the comment lingers —
+     the `#[expect]` semantics for comment suppressions) and unindexed new
+     suppressions both fail enforce mode.
    - **Scope integrity**: every workspace member must be classified in
      `perf-lint.toml` `[tiers]` (strict / relaxed / excluded); re-pointing a
      tier at a missing path or double-tiering fails with exit 2.
    - **Policy + tool tamper guard**: the gate refuses to run from a dirty or
-     locally-committed lint-tool checkout, and fails when `perf-lint.toml` /
-     the baseline changed vs the merge-base. Overrides are explicit and loud:
-     `--allow-dirty-tool`, `--allow-tool-bump`, `--allow-policy-edit`.
+     locally-committed lint-tool checkout. Policy-file changes vs the
+     merge-base require `--allow-policy-edit` — EXCEPT strict monotone
+     decreases (`--policy-decrease` verdict): paying debt down auto-passes
+     with a note, raising counts never does. Tool overrides are explicit and
+     loud: `--allow-dirty-tool`, `--allow-tool-bump`.
      For CI, run the gate from a separate controlled clone of this repo rather
      than from the host's own submodule (see docs/PERF-LINT-GUIDE.md §L2.5).
 

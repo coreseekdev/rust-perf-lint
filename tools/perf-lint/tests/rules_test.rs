@@ -1,6 +1,6 @@
 use perf_lint::{
-    lint_paths, lint_source, lint_source_with_rules, parse_workspace_members, scope_check,
-    Baseline, ProjectConfig, RulesConfig, Tier,
+    is_monotone_decrease, lint_paths, lint_source, lint_source_with_rules, parse_workspace_members,
+    policy_counts_json, scope_check, Baseline, ProjectConfig, RulesConfig, SuppressionIndex, Tier,
 };
 use std::path::{Path, PathBuf};
 
@@ -468,6 +468,110 @@ fn suppression_ratchet_flags_new_suppressions_via_baseline() {
         2,
         "newly added suppressions beyond baseline must be regressions, got {regressions:?}"
     );
+}
+
+#[test]
+fn suppressed_pseudo_finding_carries_documented_reason() {
+    let src = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "identity-keyed memo by Rc::ptr_eq")
+            a: Rc<str>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
+    let supp: Vec<_> = diags.iter().filter(|d| d.rule == "PERF001-SUPPRESSED").collect();
+    assert_eq!(supp.len(), 1);
+    assert_eq!(supp[0].help, "identity-keyed memo by Rc::ptr_eq");
+}
+
+#[test]
+fn suppression_index_detects_stale_and_unindexed_entries() {
+    let src = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "documented bridge")
+            a: Rc<str>,
+            // perf-lint:expect(PERF001, reason = "documented bridge two")
+            b: Rc<str>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
+    let index = SuppressionIndex::from_diagnostics(&diags);
+    assert_eq!(index.suppressions.len(), 2);
+
+    // Current state matches the index: clean audit.
+    let (stale, unindexed) = index.verify(&diags);
+    assert!(stale.is_empty() && unindexed.is_empty());
+
+    // A site loses its underlying violation (comment lingers) → STALE.
+    let mut still_has_comment = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "documented bridge")
+            a: String,
+            // perf-lint:expect(PERF001, reason = "documented bridge two")
+            b: Rc<str>,
+        }
+    "#;
+    let now = lint_source("fixture.rs", still_has_comment, Tier::Strict, false).expect("parse");
+    let (stale, unindexed) = index.verify(&now);
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(unindexed.is_empty());
+
+    // A new suppression appears without an index entry → UNINDEXED.
+    still_has_comment = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "documented bridge")
+            a: Rc<str>,
+            // perf-lint:expect(PERF001, reason = "documented bridge two")
+            b: Rc<str>,
+            // perf-lint:expect(PERF001, reason = "sneaky third")
+            c: Rc<str>,
+        }
+    "#;
+    let now = lint_source("fixture.rs", still_has_comment, Tier::Strict, false).expect("parse");
+    let (stale, unindexed) = index.verify(&now);
+    assert!(stale.is_empty());
+    assert_eq!(unindexed.len(), 1, "{unindexed:?}");
+    assert_eq!(unindexed[0].reason, "sneaky third");
+}
+
+#[test]
+fn monotone_decrease_predicate_and_policy_counts() {
+    // Baseline shape.
+    let old_base = policy_counts_json(r#"{"counts": {"a.rs": {"PERF001": 5, "PERF006": 2}}}"#).unwrap();
+    let ok_new = policy_counts_json(r#"{"counts": {"a.rs": {"PERF001": 3, "PERF006": 2}}}"#).unwrap();
+    let bad_new = policy_counts_json(r#"{"counts": {"a.rs": {"PERF001": 5, "PERF006": 3}}}"#).unwrap();
+    let new_file = policy_counts_json(
+        r#"{"counts": {"a.rs": {"PERF001": 3}, "b.rs": {"PERF002": 1}}}"#,
+    )
+    .unwrap();
+    assert!(is_monotone_decrease(&old_base, &ok_new));
+    assert!(!is_monotone_decrease(&old_base, &bad_new));
+    assert!(!is_monotone_decrease(&old_base, &new_file), "new debt under a new key is not a decrease");
+
+    // Suppression-index shape tallies into the same comparator.
+    let old_idx = policy_counts_json(
+        r#"{"suppressions": [
+            {"file": "a.rs", "rule": "PERF001", "message": "m1", "reason": "r1", "line": 1},
+            {"file": "a.rs", "rule": "PERF001", "message": "m2", "reason": "r2", "line": 2}
+        ]}"#,
+    )
+    .unwrap();
+    let new_idx = policy_counts_json(
+        r#"{"suppressions": [
+            {"file": "a.rs", "rule": "PERF001", "message": "m1", "reason": "r1", "line": 7}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(is_monotone_decrease(&old_idx, &new_idx), "one suppression removed = decrease");
+    let grown_idx = policy_counts_json(
+        r#"{"suppressions": [
+            {"file": "a.rs", "rule": "PERF001", "message": "m1", "reason": "r1", "line": 7},
+            {"file": "a.rs", "rule": "PERF001", "message": "m2", "reason": "r2", "line": 8},
+            {"file": "a.rs", "rule": "PERF001", "message": "m3", "reason": "r3", "line": 9}
+        ]}"#,
+    )
+    .unwrap();
+    assert!(!is_monotone_decrease(&old_idx, &grown_idx));
 }
 
 #[test]

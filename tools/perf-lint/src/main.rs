@@ -3,7 +3,10 @@
 // the audited-exception shape the strict config intends.
 #![expect(clippy::disallowed_macros, reason = "batch CLI stderr reporting, not hot-path output")]
 
-use perf_lint::{lint_paths, scope_check, Baseline, Diagnostic, ProjectConfig, Tier};
+use perf_lint::{
+    is_monotone_decrease, lint_paths, policy_counts_json, scope_check, Baseline, Diagnostic,
+    ProjectConfig, SuppressionIndex, Tier,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -42,6 +45,11 @@ Options:
   --include-tests                   Also scan #[cfg(test)] modules and tests/ dirs
   --baseline <FILE>                 Ratchet mode: only fail on regressions above baseline counts
   --write-baseline <FILE>           Write current counts to baseline JSON (for future freeze)
+  --suppressions <FILE>             Audit suppression index: stale indexed entries (violation gone,
+                                    comment lingers) and unindexed new suppressions both fail
+  --write-suppressions <FILE>       Write current suppressed findings as a suppression index JSON
+  --policy-decrease <OLD> <NEW>     Compare two policy files (baseline or suppression index);
+                                    exit 0 iff NEW is a pointwise monotone decrease of OLD
   --print-clippy-packages strict|relaxed  Print configured Clippy package names (one per line)
   -h, --help                        Show this help"
 }
@@ -57,6 +65,8 @@ fn main() -> ExitCode {
     let mut include_tests = false;
     let mut baseline_path: Option<PathBuf> = None;
     let mut write_baseline_path: Option<PathBuf> = None;
+    let mut suppressions_path: Option<PathBuf> = None;
+    let mut write_suppressions_path: Option<PathBuf> = None;
     let mut print_clippy_pkgs: Option<Tier> = None;
 
     let mut i = 0;
@@ -152,6 +162,31 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 write_baseline_path = Some(PathBuf::from(&args[i]));
+            }
+            "--suppressions" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --suppressions requires a file path");
+                    return ExitCode::from(2);
+                }
+                suppressions_path = Some(PathBuf::from(&args[i]));
+            }
+            "--write-suppressions" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-suppressions requires a file path");
+                    return ExitCode::from(2);
+                }
+                write_suppressions_path = Some(PathBuf::from(&args[i]));
+            }
+            "--policy-decrease" => {
+                if i + 2 >= args.len() {
+                    eprintln!("error: --policy-decrease requires OLD and NEW file paths");
+                    return ExitCode::from(2);
+                }
+                let old = PathBuf::from(&args[i + 1]);
+                let new = PathBuf::from(&args[i + 2]);
+                return policy_decrease_main(&old, &new);
             }
             "--print-clippy-packages" => {
                 i += 1;
@@ -296,6 +331,68 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if let Some(out_path) = write_suppressions_path {
+        let index = SuppressionIndex::from_diagnostics(&all_diags);
+        let json = serde_json::to_string_pretty(&index).expect("serialize suppression index");
+        if let Err(e) = fs::write(&out_path, json) {
+            eprintln!("failed to write suppression index {}: {e}", out_path.display());
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "wrote suppression index ({} entries) to {}",
+            index.suppressions.len(),
+            out_path.display()
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(ref idx_path) = suppressions_path {
+        let raw = match fs::read_to_string(idx_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("failed to read suppression index {}: {e}", idx_path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let index: SuppressionIndex = match serde_json::from_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("failed to parse suppression index {}: {e}", idx_path.display());
+                return ExitCode::from(2);
+            }
+        };
+        let (stale, unindexed) = index.verify(&all_diags);
+        if !stale.is_empty() || !unindexed.is_empty() {
+            println!(
+                "=== suppression index audit: {} stale, {} unindexed ===",
+                stale.len(),
+                unindexed.len()
+            );
+            for e in &stale {
+                println!(
+                    "STALE   {}:{} [{}] — violation gone, remove the perf-lint:expect comment and the index entry",
+                    e.file, e.line, e.rule
+                );
+                println!("  reason was: {}", e.reason);
+            }
+            for e in &unindexed {
+                println!(
+                    "UNINDEXED {}:{} [{}] — add to the index (--write-suppressions)",
+                    e.file, e.line, e.rule
+                );
+                println!("  reason: {}", e.reason);
+            }
+            if mode == Mode::Enforce {
+                return ExitCode::FAILURE;
+            }
+        } else {
+            println!(
+                "suppression index audit: {} entries all accounted",
+                index.suppressions.len()
+            );
+        }
+    }
+
     let has_baseline = baseline_path.is_some();
     let (real_diags, suppressed_diags): (Vec<Diagnostic>, Vec<Diagnostic>) = {
         let effective = if let Some(base_path) = baseline_path {
@@ -353,6 +450,36 @@ fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// `--policy-decrease OLD NEW`: verdict for the gate's policy-drift auto-pass.
+/// Both files are policy artifacts (ratchet baseline or suppression index);
+/// the gate allows a change silently only when NEW is a pointwise decrease.
+fn policy_decrease_main(old_path: &PathBuf, new_path: &PathBuf) -> ExitCode {
+    let load = |p: &PathBuf| -> Result<BTreeMap<String, BTreeMap<String, usize>>, String> {
+        let text = fs::read_to_string(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        policy_counts_json(&text).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let (old_counts, new_counts) = match (load(old_path), load(new_path)) {
+        (Ok(o), Ok(n)) => (o, n),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("perf-lint error: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let total = |m: &BTreeMap<String, BTreeMap<String, usize>>| -> usize {
+        m.values().map(|r| r.values().sum::<usize>()).sum()
+    };
+    let decreased = is_monotone_decrease(&old_counts, &new_counts);
+    let (o, n) = (total(&old_counts), total(&new_counts));
+    println!(
+        "POLICY-DECREASE: {} ({} -> {} entries, delta {:+})",
+        if decreased { "yes" } else { "no" },
+        o,
+        n,
+        n as i64 - o as i64
+    );
+    ExitCode::from(if decreased { 0 } else { 1 })
 }
 
 fn print_text_report(

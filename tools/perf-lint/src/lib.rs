@@ -39,6 +39,161 @@ pub struct Baseline {
     pub counts: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
+/// One audited suppression site, as recorded in the host's
+/// `perf-lint-suppressions.json` index. Identity for staleness matching is
+/// `(file, rule, message)` — stable under line shifts, unlike line numbers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SupEntry {
+    pub file: String,
+    pub rule: String,
+    pub message: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub line: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct SuppressionIndex {
+    pub suppressions: Vec<SupEntry>,
+}
+
+impl SuppressionIndex {
+    /// One index entry per suppressed finding — no dedup: several sites can
+    /// carry identical (file, rule, message) diagnostics and each is its own
+    /// audited exception. Verify() matches by (file, rule, message) counts,
+    /// which stays stable when lines shift.
+    pub fn from_diagnostics(diags: &[Diagnostic]) -> Self {
+        let mut suppressions: Vec<SupEntry> = diags
+            .iter()
+            .filter(|d| d.rule.ends_with("-SUPPRESSED"))
+            .map(|d| SupEntry {
+                file: d.file.clone(),
+                rule: d.rule.trim_end_matches("-SUPPRESSED").to_string(),
+                message: d.message.clone(),
+                reason: d.help.clone(),
+                line: d.line,
+            })
+            .collect();
+        suppressions.sort_by(|a, b| {
+            (&a.file, &a.rule, &a.message, &a.reason, a.line).cmp(&(&b.file, &b.rule, &b.message, &b.reason, b.line))
+        });
+        Self { suppressions }
+    }
+
+    /// Audit the current suppressed findings against the index.
+    /// Returns `(stale, unindexed)`:
+    /// - stale: an indexed suppression no longer matches any current finding —
+    ///   the underlying violation disappeared while the `perf-lint:expect(...)`
+    ///   comment lingers (the comment-based analogue of an unfulfilled
+    ///   `#[expect]`). Fix: delete the comment and the index entry.
+    /// - unindexed: a suppression present in the code but missing from the
+    ///   index — not audited. Fix: `--write-suppressions` to re-record.
+    pub fn verify(&self, current: &[Diagnostic]) -> (Vec<SupEntry>, Vec<SupEntry>) {
+        let key = |f: &str, r: &str, m: &str| (f.to_string(), r.to_string(), m.to_string());
+        let current_keys: BTreeMap<(String, String, String), usize> = {
+            let mut m = BTreeMap::new();
+            for d in current {
+                if d.rule.ends_with("-SUPPRESSED") {
+                    let rule = d.rule.trim_end_matches("-SUPPRESSED").to_string();
+                    *m.entry(key(&d.file, &rule, &d.message)).or_insert(0) += 1;
+                }
+            }
+            m
+        };
+        let mut indexed_keys: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        let mut stale: Vec<SupEntry> = Vec::new();
+        let mut unindexed: Vec<SupEntry> = Vec::new();
+        for e in &self.suppressions {
+            *indexed_keys
+                .entry(key(&e.file, &e.rule, &e.message))
+                .or_insert(0) += 1;
+        }
+        for (k, want) in &indexed_keys {
+            let have = current_keys.get(k).copied().unwrap_or(0);
+            if have < *want {
+                let e = self
+                    .suppressions
+                    .iter()
+                    .find(|e| key(&e.file, &e.rule, &e.message) == *k)
+                    .cloned()
+                    .unwrap();
+                stale.push(e);
+            }
+        }
+        // Surplus current findings beyond the indexed count per key are
+        // unindexed suppressions.
+        for (k, &cur) in &current_keys {
+            let indexed = indexed_keys.get(k).copied().unwrap_or(0);
+            if cur > indexed {
+                for d in current
+                    .iter()
+                    .filter(|d| {
+                        d.rule.ends_with("-SUPPRESSED")
+                            && key(
+                                &d.file,
+                                d.rule.trim_end_matches("-SUPPRESSED"),
+                                &d.message,
+                            ) == *k
+                    })
+                    .skip(indexed)
+                    .take(cur - indexed)
+                {
+                    unindexed.push(SupEntry {
+                        file: d.file.clone(),
+                        rule: d.rule.trim_end_matches("-SUPPRESSED").to_string(),
+                        message: d.message.clone(),
+                        reason: d.help.clone(),
+                        line: d.line,
+                    });
+                }
+            }
+        }
+        (stale, unindexed)
+    }
+}
+
+/// Tally a policy artifact (baseline `{counts}` or suppression index
+/// `{suppressions}`) into `file -> rule -> count` so both share the
+/// monotone-decrease comparator.
+pub fn policy_counts_json(text: &str) -> Result<BTreeMap<String, BTreeMap<String, usize>>, String> {
+    if let Ok(base) = serde_json::from_str::<Baseline>(text) {
+        return Ok(base.counts);
+    }
+    let idx: SuppressionIndex = serde_json::from_str(text)
+        .map_err(|e| format!("not a baseline or suppression index: {e}"))?;
+    let mut counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for e in idx.suppressions {
+        *counts.entry(e.file).or_default().entry(e.rule).or_insert(0) += 1;
+    }
+    Ok(counts)
+}
+
+/// Strict monotone decrease: `new` may drop entries or lower counts pointwise,
+/// never raise them or introduce positive counts under new keys. This is the
+/// auto-pass predicate the gate uses to distinguish "debt was paid down"
+/// (allowed silently) from "policy was relaxed" (requires explicit ack).
+pub fn is_monotone_decrease(
+    old: &BTreeMap<String, BTreeMap<String, usize>>,
+    new: &BTreeMap<String, BTreeMap<String, usize>>,
+) -> bool {
+    for (file, new_rules) in new {
+        let Some(old_rules) = old.get(file) else {
+            if new_rules.values().any(|&c| c > 0) {
+                return false;
+            }
+            continue;
+        };
+        for (rule, &c) in new_rules {
+            let old_c = old_rules.get(rule).copied().unwrap_or(0);
+            if c > old_c {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 impl Baseline {
     pub fn from_diagnostics(diags: &[Diagnostic]) -> Self {
         let mut counts: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();

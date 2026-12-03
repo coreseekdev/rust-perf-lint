@@ -72,7 +72,8 @@ Clippy 的 `disallowed-types` 无法匹配泛型实参，也无法感知项目�
 | 等价类内换型（`Rc<str>` → `Box<str>` 只消除引用计数，堆分配依旧） | 全类共用 `PERF001` 规则号，换型计数不变，永不显示为进展；且 `Box<str>` 在 relaxed tier 同样命中 |
 | `type N = Box<str>` 别名隐藏 | 文件级别名预扫描 + 使用点展开（`PERF019` + `PERF001` 双重命中，含别名链与 `#[cfg(test)]` 内模块） |
 | `use std::rc::Rc as Foo` 导入重命名 | `use` 树预扫描，按原始名归类、绑定名回填，使用点照常命中 |
-| 喷 `perf-lint:expect(..., reason)` 豁免 | 豁免记账 + baseline 棘轮：新增豁免即回归 |
+| 喷 `perf-lint:expect(..., reason)` 豁免 | 豁免记账 + baseline 棘轮：新增豁免即回归；另有**豁免索引**（`perf-lint-suppressions.json`，`--suppressions`）：每条豁免登记 (file, rule, message, reason)，陈旧条目（底层违例已消失而注释残留——未满足的 `#[expect]` 语义）与未登记的新豁免都强制失败。`--write-suppressions` 生成/刷新 |
+| 基线/索引改动本身就是一次策略放宽 | **严格单调下降自动放行**：`--policy-decrease OLD NEW` 判定新文件是否逐键不增——只还债（下降）静默放行并打印 note，任何回升/新负债仍要求 `--allow-policy-edit` |
 | 新建/移动 crate 逃出 tier 覆盖 | scope integrity check：workspace 全部 members 必须归类到 strict/relaxed/excluded；tier 指向不存在的路径、一 crate 双 tier 均为配置错误（exit 2） |
 | 改 `perf-lint.toml` 降 tier、重置 ratchet baseline | `perf-lint.sh --policy-guard`（默认开启）：策略文件相对 merge-base 有改动即失败，需 `--allow-policy-edit` 显式确认；新增策略文件不算 drift |
 | 本地改弱 lint 工具（它是 submodule，gate 自己住在里面） | `perf-lint.sh` 启动即检查工具 checkout：dirty（`--allow-dirty-tool` 可越）或 HEAD 含 origin/main 之外的提交（`--allow-tool-bump` 可越）均失败；宿主可在 `[tool] pin = "<sha>"` 钉死工具版本 |

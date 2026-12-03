@@ -149,51 +149,61 @@ struct PerfVisitor<'a> {
 }
 
 impl<'a> PerfVisitor<'a> {
-    fn is_suppressed(&self, line: usize, rule: &str) -> bool {
-        let check_line = |idx: usize| -> bool {
-            let Some(text) = self.lines.get(idx) else {
-                return false;
-            };
+    /// Suppress check that also extracts the documented `reason = "..."` so
+    /// the `<RULE>-SUPPRESSED` pseudo-finding (and the suppression index)
+    /// carries the audit rationale.
+    fn suppression_reason(&self, line: usize, rule: &str) -> Option<String> {
+        let check_line = |idx: usize| -> Option<String> {
+            let text = self.lines.get(idx)?;
             let marker = text
                 .find("perf-lint:expect(")
                 .map(|pos| &text[pos + "perf-lint:expect(".len()..])
                 .or_else(|| {
                     text.find("rtcl-lint:expect(")
                         .map(|pos| &text[pos + "rtcl-lint:expect(".len()..])
-                });
-            let Some(rest) = marker else {
-                return false;
-            };
-            let Some(end) = rest.find(')') else {
-                return false;
-            };
-            let inner = &rest[..end];
+                })?;
+            let close = marker.find(')')?;
+            let inner = &marker[..close];
             // Must name the exact rule AND provide a non-empty `reason = "..."`.
             let has_rule = inner.split(',').next().is_some_and(|r| r.trim() == rule);
-            let has_reason = inner.contains("reason = \"") && !inner.contains("reason = \"\"");
-            has_rule && has_reason
+            if !has_rule {
+                return None;
+            }
+            let pos = inner.find("reason = \"")?;
+            let tail = &inner[pos + "reason = \"".len()..];
+            let reason = tail.split('"').next().unwrap_or("");
+            if reason.is_empty() {
+                return None;
+            }
+            Some(reason.to_string())
         };
 
         if line == 0 {
-            return false;
+            return None;
         }
         // Support inline comment on the same line or immediately preceding line.
-        check_line(line - 1) || (line >= 2 && check_line(line - 2))
+        if let Some(reason) = check_line(line - 1) {
+            return Some(reason);
+        }
+        if line >= 2 {
+            return check_line(line - 2);
+        }
+        None
     }
 
     fn emit(&mut self, line: usize, rule: &str, message: impl Into<String>, help: impl Into<String>) {
         let message = message.into();
-        if self.is_suppressed(line, rule) {
+        if let Some(reason) = self.suppression_reason(line, rule) {
             // Suppressions are accounted, not hidden: they surface as a
             // `<RULE>-SUPPRESSED` pseudo-finding that the ratchet baseline
-            // holds, so spraying suppressions with plausible-sounding reasons
-            // is itself a countable regression.
+            // holds and the suppression index audits, so spraying suppressions
+            // with plausible-sounding reasons is itself a countable regression.
             self.diagnostics.push(Diagnostic {
                 file: self.file.to_string(),
                 line,
                 rule: format!("{rule}-SUPPRESSED"),
                 message,
-                help: "suppressed via perf-lint:expect(..., reason) — recorded in the ratchet baseline; exceeding the baseline's suppression count fails the gate".into(),
+                help: reason,
             });
             return;
         }
