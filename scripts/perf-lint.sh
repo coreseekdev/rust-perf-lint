@@ -357,6 +357,39 @@ L2_COMMON=(--workspace "$WORKSPACE")
 if [[ -n "$CONFIG" ]]; then
     L2_COMMON+=(--config "$CONFIG")
 fi
+
+# Host-level false-positive rulings (perf-lint.toml [clippy] *_excluded_lints):
+# lints removed from the tier's flag list before the gate runs them (e.g.
+# suboptimal_flops on a byte-fidelity port, where the suggested FMA rewrite
+# changes float results). Exclusions are POLICY — they live in perf-lint.toml,
+# which the policy-drift guard above already audits. Fail-open by design: if
+# the query fails, NO exclusions are applied, which is the stricter direction.
+# The --self-test legs below keep the RAW lists — the tool's own red/green
+# fixtures must not depend on host policy.
+filter_flags() { # $1=tier; remaining args = flat lint-flag tokens (flag, lint, flag, lint, ...)
+    local tier="$1"; shift
+    local excluded
+    excluded="$(cargo run -q --manifest-path "$LINT_ROOT/Cargo.toml" -p perf-lint "${OFFLINE_FLAG[@]}" -- \
+        --workspace "$WORKSPACE" ${CONFIG:+--config "$CONFIG"} \
+        --print-clippy-excluded-lints "$tier" 2>/dev/null || true)"
+    local -a ex=()
+    [[ -n "$excluded" ]] && mapfile -t ex <<< "$excluded"
+    local -a out=()
+    local d lint e drop
+    while (( $# >= 2 )); do
+        d="$1"; lint="$2"; shift 2
+        drop=0
+        for e in ${ex[@]+"${ex[@]}"}; do
+            if [[ -n "$e" && "$lint" == "$e" ]]; then drop=1; break; fi
+        done
+        [[ $drop -eq 0 ]] && out+=("$d" "$lint")
+    done
+    if [[ ${#out[@]} -gt 0 ]]; then
+        printf '%s\n' "${out[@]}"
+    fi
+}
+mapfile -t STRICT_FLAGS < <(filter_flags strict ${CLIPPY_STRICT_FLAGS[@]+"${CLIPPY_STRICT_FLAGS[@]}"})
+mapfile -t RELAXED_FLAGS < <(filter_flags relaxed ${CLIPPY_RELAXED_FLAGS[@]+"${CLIPPY_RELAXED_FLAGS[@]}"})
 # Suppression index (audited registry of perf-lint:expect sites): when the
 # host keeps one, every L2 pass cross-checks it — stale entries (violation
 # gone, comment lingers) and unindexed new suppressions fail enforce mode.
@@ -382,7 +415,7 @@ if [[ $SKIP_CLIPPY -eq 0 ]]; then
                 [[ -z "$pkg" ]] && continue
                 echo "--- clippy (strict): $pkg ---"
                 if ! CLIPPY_CONF_DIR="$LINT_ROOT/config/strict" \
-                    cargo clippy --manifest-path "$WORKSPACE/Cargo.toml" -p "$pkg" --lib --no-deps "${OFFLINE_FLAG[@]}" -- "${CLIPPY_STRICT_FLAGS[@]}"; then
+                    cargo clippy --manifest-path "$WORKSPACE/Cargo.toml" -p "$pkg" --lib --no-deps "${OFFLINE_FLAG[@]}" -- "${STRICT_FLAGS[@]}"; then
                     if [[ "$MODE" == "enforce" ]]; then
                         FAIL=1
                     fi
@@ -398,7 +431,7 @@ if [[ $SKIP_CLIPPY -eq 0 ]]; then
                 [[ -z "$pkg" ]] && continue
                 echo "--- clippy (relaxed): $pkg ---"
                 if ! CLIPPY_CONF_DIR="$LINT_ROOT/config/relaxed" \
-                    cargo clippy --manifest-path "$WORKSPACE/Cargo.toml" -p "$pkg" --lib --no-deps "${OFFLINE_FLAG[@]}" -- "${CLIPPY_RELAXED_FLAGS[@]}"; then
+                    cargo clippy --manifest-path "$WORKSPACE/Cargo.toml" -p "$pkg" --lib --no-deps "${OFFLINE_FLAG[@]}" -- "${RELAXED_FLAGS[@]}"; then
                     if [[ "$MODE" == "enforce" ]]; then
                         FAIL=1
                     fi

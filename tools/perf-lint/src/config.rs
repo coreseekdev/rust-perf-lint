@@ -40,6 +40,20 @@ pub struct ClippyConfig {
     /// Cargo package names (`-p <name>`) linted with `config/relaxed/clippy.toml`.
     #[serde(default)]
     pub relaxed_packages: Vec<String>,
+    /// Host-level false-positive rulings: lints REMOVED from the tier's
+    /// clippy flag list before the gate runs them (e.g. `clippy::suboptimal_flops`
+    /// on a byte-fidelity port, where the suggested FMA rewrite changes float
+    /// results). Exclusions are POLICY: they live in perf-lint.toml, so the
+    /// gate's policy-drift guard sees every change (first introduction is a
+    /// feature; edits vs the merge-base require --allow-policy-edit). Keep the
+    /// per-lint ruling as an inline comment next to the entry, and prefer
+    /// excluding the lint outright ONLY when its premise conflicts with a
+    /// documented host design — genuine hygiene asks stay in the census.
+    #[serde(default)]
+    pub strict_excluded_lints: Vec<String>,
+    /// Same contract as `strict_excluded_lints`, for the relaxed tier.
+    #[serde(default)]
+    pub relaxed_excluded_lints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

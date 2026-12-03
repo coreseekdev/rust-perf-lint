@@ -39,6 +39,13 @@ binary that wants its allocation and hot-path story told）:
    [clippy]
    strict_packages = ["my-vm", "my-ir", "my-parser"]
    relaxed_packages = ["my-cli"]
+   # Host-level false-positive rulings: lints removed from the tier's clippy
+   # flag list (policy — audited by the gate's policy-drift guard; keep the
+   # per-lint ruling as an inline comment). Only exclude when a lint's premise
+   # conflicts with a documented host design (e.g. suboptimal_flops on a
+   # byte-fidelity port, where FMA rewrites change float results); genuine
+   # hygiene asks stay in the census.
+   strict_excluded_lints = ["clippy::suboptimal_flops"]
 
    [rules]
    extra_small_types = ["Value", "NodeId"]

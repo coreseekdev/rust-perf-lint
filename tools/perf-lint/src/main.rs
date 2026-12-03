@@ -51,6 +51,7 @@ Options:
   --policy-decrease <OLD> <NEW>     Compare two policy files (baseline or suppression index);
                                     exit 0 iff NEW is a pointwise monotone decrease of OLD
   --print-clippy-packages strict|relaxed  Print configured Clippy package names (one per line)
+  --print-clippy-excluded-lints strict|relaxed  Print configured Clippy lint exclusions (one per line)
   -h, --help                        Show this help"
 }
 
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
     let mut suppressions_path: Option<PathBuf> = None;
     let mut write_suppressions_path: Option<PathBuf> = None;
     let mut print_clippy_pkgs: Option<Tier> = None;
+    let mut print_clippy_excluded: Option<Tier> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -203,6 +205,21 @@ fn main() -> ExitCode {
                     }
                 };
             }
+            "--print-clippy-excluded-lints" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --print-clippy-excluded-lints requires strict|relaxed");
+                    return ExitCode::from(2);
+                }
+                print_clippy_excluded = match args[i].as_str() {
+                    "strict" => Some(Tier::Strict),
+                    "relaxed" => Some(Tier::Relaxed),
+                    other => {
+                        eprintln!("error: unknown tier '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
+            }
             other => {
                 eprintln!("error: unknown option '{other}'\n{}", usage());
                 return ExitCode::from(2);
@@ -253,6 +270,17 @@ fn main() -> ExitCode {
         };
         for p in pkgs {
             println!("{p}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some(t) = print_clippy_excluded {
+        let excluded = match t {
+            Tier::Strict => &cfg.clippy.strict_excluded_lints,
+            Tier::Relaxed => &cfg.clippy.relaxed_excluded_lints,
+        };
+        for l in excluded {
+            println!("{l}");
         }
         return ExitCode::SUCCESS;
     }

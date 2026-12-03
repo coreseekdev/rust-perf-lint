@@ -631,6 +631,7 @@ fn parses_project_config_toml() {
         [clippy]
         strict_packages = ["vm", "ir"]
         relaxed_packages = ["cli"]
+        strict_excluded_lints = ["clippy::suboptimal_flops"]
 
         [rules]
         extra_small_types = ["Value", "NodeId"]
@@ -640,6 +641,18 @@ fn parses_project_config_toml() {
     .expect("valid perf-lint.toml");
     assert_eq!(cfg.tiers.strict, vec!["crates/vm", "crates/ir"]);
     assert_eq!(cfg.clippy.relaxed_packages, vec!["cli"]);
+    assert_eq!(cfg.clippy.strict_excluded_lints, vec!["clippy::suboptimal_flops"]);
+    // The exclusion lists are optional: a config without them defaults to
+    // empty (no exclusions = the full strict flag list).
+    let minimal: ProjectConfig = toml::from_str(
+        r#"
+        [clippy]
+        strict_packages = ["vm"]
+        "#,
+    )
+    .expect("minimal perf-lint.toml");
+    assert!(minimal.clippy.strict_excluded_lints.is_empty());
+    assert!(minimal.clippy.relaxed_excluded_lints.is_empty());
     assert_eq!(cfg.rules.inline_always_max_lines, 20);
 }
 
