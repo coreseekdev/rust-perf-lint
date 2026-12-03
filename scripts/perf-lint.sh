@@ -364,8 +364,12 @@ fi
 # changes float results). Exclusions are POLICY — they live in perf-lint.toml,
 # which the policy-drift guard above already audits. Fail-open by design: if
 # the query fails, NO exclusions are applied, which is the stricter direction.
-# The --self-test legs below keep the RAW lists — the tool's own red/green
-# fixtures must not depend on host policy.
+# An excluded lint is replaced with `-A <lint>` (not just dropped): clippy's
+# disallowed_types/methods/macros are AUTO-ENABLED warn-level by their
+# clippy.toml config tables regardless of command-line flags, so dropping the
+# `-D` pair alone would leave them firing; an explicit allow outranks the
+# table-driven enablement. The --self-test legs below keep the RAW lists —
+# the tool's own red/green fixtures must not depend on host policy.
 filter_flags() { # $1=tier; remaining args = flat lint-flag tokens (flag, lint, flag, lint, ...)
     local tier="$1"; shift
     local excluded
@@ -382,7 +386,11 @@ filter_flags() { # $1=tier; remaining args = flat lint-flag tokens (flag, lint, 
         for e in ${ex[@]+"${ex[@]}"}; do
             if [[ -n "$e" && "$lint" == "$e" ]]; then drop=1; break; fi
         done
-        [[ $drop -eq 0 ]] && out+=("$d" "$lint")
+        if [[ $drop -eq 1 ]]; then
+            out+=("-A" "$lint")
+        else
+            out+=("$d" "$lint")
+        fi
     done
     if [[ ${#out[@]} -gt 0 ]]; then
         printf '%s\n' "${out[@]}"
