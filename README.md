@@ -10,7 +10,7 @@ binary that wants its allocation and hot-path story told）:
 | **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF019` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted (plus an auditable suppression index), and the gate checks config scope/tamper. Built-in ratchet baseline engine. |
 | **L3** | `crates/perf-guard` (`#![no_std]` + `alloc`, 0 deps) | Compile-time `assert_cache_line_aligned!`, `assert_cache_line_packed!`, `assert_stack_object!`, `CacheLineAligned<T>`, and drop-freed `DenseArena<T>`, `PoolArena<T>`, `StringArena` (4-byte `SymId` / `Handle<T>`). |
 | **L4** | `scripts/type-size-audit.sh` | Nightly `-Zprint-type-sizes` Top-N size, cache-line count, and padding audit. |
-| **L5** | `scripts/flamegraph.sh` + `crates/alloc-probe` + `docs/PROFILING.md` | Profiling: CPU flamegraph harness (perf → gdb SIGABRT adaptive channels, generic command), drop-in counting global allocator (alloc/dealloc/realloc counts+bytes, live/peak, size-bucket histogram, section deltas), jemalloc heap-profiling recipe. |
+| **L5** | `scripts/flamegraph.sh` + `scripts/perf-compare.sh` + `crates/alloc-probe` + `docs/PROFILING.md` | Profiling: CPU flamegraph harness (perf → gdb SIGABRT adaptive channels, generic command, `PERF_CALL_GRAPH`/`PERF_FREQ` knobs), interleaved A/B wall-time comparison harness (min-of-N, taskset pinning, append-only baseline — the audited graphviz-rs T9 gate protocol), drop-in counting global allocator (alloc/dealloc/realloc counts+bytes, live/peak, size-bucket histogram, section deltas), jemalloc heap-profiling recipe. |
 
 ## What's Inside
 
@@ -93,5 +93,16 @@ binary that wants its allocation and hot-path story told）:
      loud: `--allow-dirty-tool`, `--allow-tool-bump`.
      For CI, run the gate from a separate controlled clone of this repo rather
      than from the host's own submodule (see docs/PERF-LINT-GUIDE.md §L2.5).
+
+6. Profile the host workspace with the L5 toolbox (see docs/PROFILING.md):
+   ```bash
+   # CPU flamegraph of any command (perf → gdb SIGABRT adaptive channels)
+   bash tools/rust-perf-lint/scripts/flamegraph.sh -o profile-out/cpu -- ./target/release/myapp --workload
+   # Interleaved A/B wall-time comparison (min-of-N, taskset, append-only baseline)
+   bash tools/rust-perf-lint/scripts/perf-compare.sh \
+     -a 'target/release/myapp --workload {file}' \
+     -b 'reference/myapp --workload {file}' \
+     --files corpus/*.case -r 5 -c 2,3
+   ```
 
 See [docs/PERF-LINT-GUIDE.md](docs/PERF-LINT-GUIDE.md) for the complete rule catalog, migration recipes, and TBD roadmap (Dylint / allocation budget gate).

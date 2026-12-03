@@ -1,8 +1,9 @@
-# PROFILING — CPU 火焰图 / 堆剖析 / 分配记账
+# PROFILING — CPU 火焰图 / 堆剖析 / 分配记账 / 墙钟对比
 
-本仓库作为公用 Rust 程序优化工具仓库的三件剖析工具：CPU 火焰图（`scripts/flamegraph.sh`）、
+本仓库作为公用 Rust 程序优化工具仓库的四件剖析工具：CPU 火焰图（`scripts/flamegraph.sh`）、
 分配记账（`crates/alloc-probe`，从 rtcl 生产实践抽取）、类型尺寸审计（`scripts/type-size-audit.sh`，
-L4）。堆剖析走 jemalloc 管线（配方见 §2）。
+L4）、双二进制墙钟对比（`scripts/perf-compare.sh`，从 graphviz-rs 的 T9 官方协议泛化）。堆剖析
+走 jemalloc 管线（配方见 §2）。
 
 ## 1. CPU 火焰图
 
@@ -19,6 +20,10 @@ bash scripts/flamegraph.sh -n 20 -o profile-out/cpu -- ./target/release/myapp -f
 三通道自适应：perf（最准）→ gdb SIGABRT 用户态采样（`perf_event_paranoid` 4 的
 机器可用）→ 解锁指引。产物：`cpu_flame.svg` + `cpu_collapsed.txt`（可 diff 两个
 版本的 collapsed 做回归对比）+ `cpu_perf.data`。
+
+perf 通道旋钮：`PERF_CALL_GRAPH`（默认 `dwarf`——没有 call graph 折叠栈只剩单帧，
+火焰图是平的；可选 `fp`/`lbr`/`none`）、`PERF_FREQ`（默认 997，审计口径的采样率）。
+`-d secs` 用 `timeout` 给 perf 通道的采样窗口封顶（不自行终止的负载用）。
 
 渲染器：装了 `inferno`（`cargo install inferno --locked`）直接出 svg；没装也会
 产出 collapsed 栈（本身可读可 diff）。
@@ -86,7 +91,45 @@ println!("loop allocated {} bytes in {} allocs (live +{})",
 与 lint 的闭环：alloc-probe 的桶尖峰定位到"谁"，对应规则（PERF001/2/4/5/8/13）
 给出"怎么改"，改完桶回落即验证。
 
+**读数红线——分配计数不是墙钟时间。** graphviz-rs 的 T10 波次是本仓库的判例：
+落地 7 项整改后 block 总数 −34%（单文件 −40/−47/−23%），墙钟时间**纹丝不动**
+（TOTAL ratio 0.79/0.78 → 0.77/0.78，噪声以内）。在 glibc tcache 地板之下，
+block 计数不是墙钟的代理——"少分配"只在你证明了分配器本身是瓶颈（或目标是
+峰值内存/字节数）时才值钱。任何分配形状的整改，先用 §5 的协议量一次墙钟再立项；
+alloc-probe 的正确用法是定位"谁在分配"，墙钟归因交给采样器（§1）与 A/B 对比（§5）。
+
 ## 4. 类型尺寸审计（L4）
 
 `bash scripts/type-size-audit.sh`——nightly `-Zprint-type-sizes` Top-N 尺寸、
 cache-line 计数与 padding 审计（结构体布局问题在分配之前解决）。
+
+## 5. 双二进制墙钟对比（perf-compare.sh）
+
+回答"这版比那版快多少"（或"移植版比参照版慢多少"）。协议从 graphviz-rs 的
+T9 官方门禁（cross-validate/perf_harness.sh，把 ratio 从 1.75 做到 0.74 的那套）
+泛化而来，两边是任意命令模板：
+
+```bash
+bash scripts/perf-compare.sh \
+  -a 'target/perf/dot -Tsvg -o /dev/null {file}' \
+  -b 'cross-validate/ref-root/bin/dot -Tsvg -o /dev/null {file}' \
+  --files cross-validate/corpus-perf/perf-*.gv \
+  -r 5 -c 2,3 --ceiling 2.0
+```
+
+协议要点（都有血泪出处）：
+
+- **A/B 交错计时**：每文件每边 1 次预热 + N 轮交错（a/b 交替跑），抵消
+  thermal/频率漂移——powersave governor 下单文件 run-to-run 波动实测 ~40%，
+  只有交错能把漂移变成两边共有的噪声。
+- **MIN 是统计量**（MEDIAN 并报）：powersave 的首轮慢尾用 min 滤掉；
+  验收口径只对 TOTAL（各文件 min 之和）谈 ~10%，不对单文件谈。
+- **taskset 钉核**（`-c`，如 2,3）：两边跑同一组固定核，录进报告头。
+- **追加式 TSV + MD 基线**（`-o` 目录下 COMPARE.tsv/COMPARE.md）：每次 run
+  追加一个带机器头（CPU/内核/governor/日期）的日期节——历史即交付物，
+  优化前后的基线序列是审计证据。
+- **`--ceiling`**：TOTAL a/b 超限即 exit 1（graphviz-rs 的 ≤2× 门禁形状），
+  可直接做 CI 门。
+
+产物判读：per-file ratio 是归因入口（哪类负载慢），TOTAL 是门禁数字；
+配合 §1 的火焰图定位到函数，配合 §3 的分配记账定位到形状。
