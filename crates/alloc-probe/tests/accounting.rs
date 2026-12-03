@@ -1,6 +1,10 @@
 //! The test binary installs the counting allocator and verifies accounting.
 //! (Only one #[global_allocator] is allowed per test binary — this file is
 //! the single integration-test crate for it.)
+//!
+//! 两用例串行进同一 #[test]（同二进制内多 #[test] 默认并行——env 探测
+//! 的 OsString 分配会串扰 live_bytes 归零断言，workspace 调度下实测
+//! 偶发 FAILED）。
 
 #[global_allocator]
 static GLOBAL: alloc_probe::CountingAlloc = alloc_probe::CountingAlloc;
@@ -26,10 +30,7 @@ fn counts_and_live_bytes_track_allocations() {
     assert_eq!(d2.live_bytes, 0, "dropping the buffers returns live bytes: {d2:?}");
     assert!(d2.dealloc_count >= 8);
     assert!(after.peak_bytes >= mid.live_bytes, "peak never under-reports live");
-}
 
-#[test]
-fn print_stats_if_env_is_silent_without_env() {
     // Must not panic and must not print when the env var is absent.
     alloc_probe::print_stats_if_env("ALLOC_PROBE_TEST_ENV_SHOULD_NOT_BE_SET");
 }
