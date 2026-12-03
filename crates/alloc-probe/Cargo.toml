@@ -1,10 +1,14 @@
 [package]
 name = "alloc-probe"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/coreseekdev/rust-perf-lint"
 description = "Drop-in counting global allocator: alloc/dealloc/realloc counts+bytes, live/peak tracking, size-bucket histogram — zero dependencies"
+# Intentionally self-contained (no *.workspace = true), same as perf-guard:
+# hosts consume this crate via `path = "tools/rust-perf-lint/crates/alloc-probe"`
+# from THEIR workspace, where `*.workspace = true` inheritance has no
+# workspace context and fails to resolve.
 
 [features]
 default = []
