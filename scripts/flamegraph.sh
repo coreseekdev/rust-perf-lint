@@ -17,9 +17,16 @@
 # Symbols: build with frame pointers / symbols first, e.g.
 #   CARGO_PROFILE_RELEASE_STRIP=none cargo build --release
 #
+# Env knobs (channel A): PERF_CALL_GRAPH=dwarf|fp|lbr (default dwarf —
+# without call graphs the collapsed stacks are single-frame and the
+# flamegraph is flat; dwarf needs the unstripped binary the script already
+# demands), PERF_FREQ (default 997, the audited sampling rate).
+#
 # Usage:
 #   bash scripts/flamegraph.sh [-o outdir] [-d secs] [-n repeats] [-k comm] \
 #        -- CMD [ARGS...]
+# -d secs bounds the perf-channel sampling window (`timeout` around the
+# command; useful for workloads that never terminate on their own).
 # Outputs ($OUT, default profile-out/cpu):
 #   cpu_flame.svg      flamegraph
 #   cpu_collapsed.txt  collapsed stacks (diffable / re-renderable)
@@ -79,18 +86,41 @@ render() {
 
 # ── A. perf ───────────────────────────────────────────────────────────
 if command -v perf >/dev/null 2>&1; then
-    if perf record -q -e cycles:u -o "$OUT/cpu_perf.data" -- "${CMD[@]}" >/dev/null 2>&1; then
+    CALL_GRAPH="${PERF_CALL_GRAPH:-dwarf}"
+    FREQ="${PERF_FREQ:-997}"
+    CG=()
+    if [[ -n "$CALL_GRAPH" && "$CALL_GRAPH" != "none" ]]; then
+        CG=(--call-graph "$CALL_GRAPH")
+    fi
+    set +e
+    timeout "$DURATION" perf record -q -F "$FREQ" -e cycles:u "${CG[@]}" \
+        -o "$OUT/cpu_perf.data" -- "${CMD[@]}" >/dev/null 2>&1
+    perf_rc=$?
+    set -e
+    # rc 124 = `timeout` bounded the run: perf already wrote the samples.
+    if [[ $perf_rc -eq 0 || $perf_rc -eq 124 ]]; then
+        FOLDED=0
+        # inferno-collapse-perf consumes `perf script` TEXT (never the raw
+        # perf.data — feeding raw data yields "Weird event line" noise).
         if command -v inferno-collapse-perf >/dev/null 2>&1; then
-            inferno-collapse-perf -i "$OUT/cpu_perf.data" > "$OUT/cpu_collapsed.txt"
-        elif [[ -f "$(dirname "${BASH_SOURCE[0]}")/tools/stackcollapse-perf.pl" ]]; then
-            perf script -i "$OUT/cpu_perf.data" \
-                | perl "$(dirname "${BASH_SOURCE[0]}")/tools/stackcollapse-perf.pl" \
-                > "$OUT/cpu_collapsed.txt"
-        else
-            perf script -i "$OUT/cpu_perf.data" > "$OUT/cpu_perf.script"
-            echo "flamegraph: perf script written ($OUT/cpu_perf.script); install inferno to fold" >&2
-            exit 0
+            if perf script -i "$OUT/cpu_perf.data" \
+                | inferno-collapse-perf > "$OUT/cpu_collapsed.txt" 2>/dev/null; then
+                FOLDED=1
+            fi
         fi
+        if [[ $FOLDED -eq 0 ]]; then
+            if [[ -f "$(dirname "${BASH_SOURCE[0]}")/tools/stackcollapse-perf.pl" ]]; then
+                perf script -i "$OUT/cpu_perf.data" \
+                    | perl "$(dirname "${BASH_SOURCE[0]}")/tools/stackcollapse-perf.pl" \
+                    > "$OUT/cpu_collapsed.txt"
+                FOLDED=1
+            else
+                perf script -i "$OUT/cpu_perf.data" > "$OUT/cpu_perf.script"
+                echo "flamegraph: perf script written ($OUT/cpu_perf.script); install inferno to fold" >&2
+                exit 0
+            fi
+        fi
+        render "$OUT/cpu_collapsed.txt"
         echo "cpu-profile[perf]: $OUT/cpu_flame.svg  $OUT/cpu_collapsed.txt  $OUT/cpu_perf.data"
         sort -t';' -k2 "$OUT/cpu_collapsed.txt" | head -12 || true
         exit 0
