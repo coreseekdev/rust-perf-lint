@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Project-agnostic AST-based high-performance Rust linter (PERF001..PERF018) with perf-lint.toml and ratchet baseline support"
+description = "Project-agnostic AST-based high-performance Rust linter (PERF001..PERF019) with alias-expansion bypass resistance, accounted suppressions, scope integrity checks, perf-lint.toml and ratchet baseline support"
 
 [dependencies]
 proc-macro2 = { version = "1.0", features = ["span-locations"] }

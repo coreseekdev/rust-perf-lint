@@ -1,4 +1,7 @@
-use perf_lint::{lint_paths, lint_source, lint_source_with_rules, Baseline, ProjectConfig, RulesConfig, Tier};
+use perf_lint::{
+    lint_paths, lint_source, lint_source_with_rules, parse_workspace_members, scope_check,
+    Baseline, ProjectConfig, RulesConfig, Tier,
+};
 use std::path::{Path, PathBuf};
 
 fn rules_of(src: &str, tier: Tier) -> Vec<String> {
@@ -37,12 +40,95 @@ fn catches_perf002_double_indirection() {
         struct Bad {
             a: Rc<Vec<u32>>,
             b: Box<Vec<u32>>,
-            c: Box<String>,
             d: Arc<Box<u32>>,
         }
     "#;
     let rules = rules_of(src, Tier::Strict);
-    assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF002").count(), 4);
+    assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF002").count(), 3);
+}
+
+#[test]
+fn heap_string_swap_invariance_same_rule_for_whole_class() {
+    // Swapping inside the heap-string class must keep the SAME rule id so
+    // type-swap "fixes" (e.g. Rc<str> -> Box<str>, which only removes the
+    // refcount, not the per-string heap allocation) cannot reduce counts.
+    let src = r#"
+        struct S {
+            a: Rc<str>,
+            b: Arc<str>,
+            c: Rc<String>,
+            d: Arc<String>,
+            e: Box<str>,
+            f: Box<String>,
+        }
+    "#;
+    // The class rule is tier-independent: the relaxed tier cannot become a
+    // dumping ground for Box<str> while Rc<str> stays banned.
+    assert_eq!(rules_of(src, Tier::Strict).iter().filter(|r| r.as_str() == "PERF001").count(), 6);
+    assert_eq!(rules_of(src, Tier::Relaxed).iter().filter(|r| r.as_str() == "PERF001").count(), 6);
+}
+
+#[test]
+fn type_alias_evading_perf001_is_flagged_at_def_and_use() {
+    let src = r#"
+        type NameStr = Box<str>;
+        struct S { name: NameStr }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
+    assert_eq!(
+        diags.iter().filter(|d| d.rule == "PERF019").count(),
+        1,
+        "alias definition must be flagged PERF019, got {diags:?}"
+    );
+    assert_eq!(
+        diags.iter().filter(|d| d.rule == "PERF001").count(),
+        2,
+        "alias use site expands to PERF001 and the alias body Box<str> is flagged directly, got {diags:?}"
+    );
+}
+
+#[test]
+fn alias_chain_resolution_flags_every_link() {
+    let src = r#"
+        type A = B;
+        type B = Rc<str>;
+        struct S { x: A }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF019").count(), 2, "{diags:?}");
+    // PERF001 fires at every link: the `type B = Rc<str>` body, the `type A = B`
+    // body (expanded through the chain), and the use site of `A` — depth of
+    // flagging matches the depth of the indirection.
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001").count(), 3, "{diags:?}");
+}
+
+#[test]
+fn import_rename_of_rc_cannot_hide_perf001() {
+    let src = r#"
+        use std::rc::Rc as Shared;
+        struct S { x: Shared<str> }
+    "#;
+    let rules = rules_of(src, Tier::Strict);
+    assert!(
+        rules.contains(&"PERF001".to_string()),
+        "renamed import must not hide `Rc<str>`, got {rules:?}"
+    );
+}
+
+#[test]
+fn nested_and_newtype_wrapped_heap_strings_still_flagged() {
+    // Newtype wrappers and nested generics do not launder the inner type:
+    // the AST visit descends through struct fields and generic arguments.
+    let src = r#"
+        struct W(Rc<str>);
+        struct S {
+            a: Option<Rc<str>>,
+            b: Vec<Box<String>>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001").count(), 3, "{diags:?}");
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF004").count(), 1, "{diags:?}");
 }
 
 #[test]
@@ -344,7 +430,44 @@ fn structured_expect_comment_suppresses_only_when_reason_present() {
         }
     "#;
     let rules = rules_of(src, Tier::Strict);
-    assert_eq!(rules.len(), 2);
+    assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF001").count(), 2);
+    // Suppressions are accounted, not hidden: they surface as a pseudo-finding.
+    assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF001-SUPPRESSED").count(), 1);
+}
+
+#[test]
+fn suppression_ratchet_flags_new_suppressions_via_baseline() {
+    let before = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "migration bridge")
+            a: Rc<str>,
+            b: Rc<str>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", before, Tier::Strict, false).expect("fixture should parse");
+    let baseline = Baseline::from_diagnostics(&diags);
+
+    // Later: the real violation was "fixed" by adding a second suppression
+    // instead of interning — the ratchet must reject the new suppression even
+    // though real violation counts did not grow.
+    let after = r#"
+        struct S {
+            // perf-lint:expect(PERF001, reason = "migration bridge")
+            a: Rc<str>,
+            // perf-lint:expect(PERF001, reason = "second bridge")
+            b: Rc<str>,
+            // perf-lint:expect(PERF001, reason = "third bridge")
+            c: Rc<str>,
+        }
+    "#;
+    let later = lint_source("fixture.rs", after, Tier::Strict, false).expect("fixture should parse");
+    let regressions = baseline.filter_regressions(&later);
+    assert_eq!(regressions.iter().filter(|d| d.rule == "PERF001").count(), 0);
+    assert_eq!(
+        regressions.iter().filter(|d| d.rule == "PERF001-SUPPRESSED").count(),
+        2,
+        "newly added suppressions beyond baseline must be regressions, got {regressions:?}"
+    );
 }
 
 #[test]
@@ -429,4 +552,82 @@ fn perf_guard_crate_itself_is_completely_clean() {
         diags.is_empty(),
         "perf-guard must satisfy all strict lints with 0 violations, got: {diags:#?}"
     );
+}
+
+#[test]
+fn parses_workspace_members_inline_and_multiline_with_inline_table() {
+    let manifest = r#"
+[package]
+name = "host"
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/a",
+    "crates/b", "crates/c",
+    { path = "apps/demo" },
+]
+
+[workspace.package]
+version = "0.1.0"
+"#;
+    let members = parse_workspace_members(manifest);
+    assert_eq!(
+        members,
+        vec!["crates/a", "crates/b", "crates/c", "apps/demo"]
+    );
+}
+
+#[test]
+fn scope_check_requires_every_member_classified() {
+    let dir = std::env::temp_dir().join(format!("perf-lint-scope-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/alpha/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/beta/src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+    // Glob members only count as crates when they carry a manifest, like cargo.
+    std::fs::write(dir.join("crates/alpha/Cargo.toml"), "[package]\nname = \"alpha\"\n").unwrap();
+    std::fs::write(dir.join("crates/beta/Cargo.toml"), "[package]\nname = \"beta\"\n").unwrap();
+
+    // Everything classified (excluded counts as classified).
+    let cfg_ok: ProjectConfig = toml::from_str(
+        r#"
+        [tiers]
+        strict = ["crates/alpha"]
+        relaxed = []
+        excluded = ["crates/beta"]
+        "#,
+    )
+    .unwrap();
+    assert!(scope_check(&dir, &cfg_ok).is_ok());
+
+    // `crates/beta` left unclassified — the escape hatch must be rejected.
+    let cfg_bad: ProjectConfig = toml::from_str(
+        r#"
+        [tiers]
+        strict = ["crates/alpha"]
+        relaxed = []
+        "#,
+    )
+    .unwrap();
+    let errs = scope_check(&dir, &cfg_bad).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.contains("crates/beta")),
+        "unclassified member must be reported, got {errs:?}"
+    );
+
+    // Re-pointing a tier at a dead path must fail.
+    let cfg_dead: ProjectConfig = toml::from_str(
+        r#"
+        [tiers]
+        strict = ["crates/alpha", "crates/ghost"]
+        relaxed = []
+        excluded = ["crates/beta"]
+        "#,
+    )
+    .unwrap();
+    let errs = scope_check(&dir, &cfg_dead).unwrap_err();
+    assert!(errs.iter().any(|e| e.contains("crates/ghost")), "{errs:?}");
+
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -5,10 +5,18 @@
 # from any host Rust workspace that mounts this repository as a git submodule
 # (e.g. tools/rust-perf-lint) with a host-level `perf-lint.toml`.
 #
+# Anti-tamper defaults:
+#   - Refuses to run from a dirty or locally-committed-away-from-origin lint
+#     tool checkout (a locally weakened tool would silently apply).
+#   - `--policy-guard` (default on when the host workspace is a git repo):
+#     fails if perf-lint.toml / the ratchet baseline changed vs the merge-base
+#     without an explicit `--allow-policy-edit` acknowledgement.
+#
 # Usage:
 #   bash scripts/perf-lint.sh --self-test
 #   bash scripts/perf-lint.sh --workspace <HOST_ROOT> [--config <FILE>] \
 #        [--mode report|enforce] [--tier strict|relaxed|all] [--baseline <JSON>] [--skip-clippy]
+#        [--policy-base <REF>] [--allow-policy-edit] [--allow-tool-bump] [--allow-dirty-tool]
 
 set -euo pipefail
 
@@ -21,6 +29,10 @@ BASELINE=""
 SELF_TEST=0
 SKIP_CLIPPY=0
 OFFLINE_FLAG=()
+POLICY_BASE=""
+ALLOW_POLICY_EDIT=0
+ALLOW_TOOL_BUMP=0
+ALLOW_DIRTY_TOOL=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,8 +44,12 @@ while [[ $# -gt 0 ]]; do
         --baseline)    BASELINE="$2"; shift 2 ;;
         --skip-clippy) SKIP_CLIPPY=1; shift ;;
         --offline)     OFFLINE_FLAG=(--offline); shift ;;
+        --policy-base) POLICY_BASE="$2"; shift 2 ;;
+        --allow-policy-edit) ALLOW_POLICY_EDIT=1; shift ;;
+        --allow-tool-bump)   ALLOW_TOOL_BUMP=1; shift ;;
+        --allow-dirty-tool)  ALLOW_DIRTY_TOOL=1; shift ;;
         -h|--help)
-            sed -n '2,12p' "$0"
+            sed -n '2,25p' "$0"
             exit 0
             ;;
         *)
@@ -42,6 +58,107 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# ---------------------------------------------------------------------------
+# Anti-tamper gate
+# ---------------------------------------------------------------------------
+
+check_tool_integrity() {
+    # Only meaningful when this script runs from a git checkout of the tool
+    # (the usual submodule / clone case). Copied-tarball deployments skip it.
+    if ! git -C "$LINT_ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if [[ -n "$(git -C "$LINT_ROOT" status --porcelain 2>/dev/null)" && $ALLOW_DIRTY_TOOL -eq 0 ]]; then
+        echo "[GATE] ERROR: lint tool checkout is DIRTY ($LINT_ROOT)." >&2
+        echo "       A locally modified tool would silently weaken the gate." >&2
+        echo "       Commit + push to coreseekdev/rust-perf-lint, or pass --allow-dirty-tool (audited)." >&2
+        exit 2
+    fi
+
+    # Local commits that origin/main has never seen: either an in-flight tool
+    # upgrade or a forged lint. Both must be acknowledged explicitly.
+    if git -C "$LINT_ROOT" show-ref --verify --quiet refs/remotes/origin/main; then
+        if ! git -C "$LINT_ROOT" merge-base --is-ancestor HEAD refs/remotes/origin/main 2>/dev/null; then
+            if [[ $ALLOW_TOOL_BUMP -eq 0 ]]; then
+                echo "[GATE] ERROR: lint tool HEAD has commits not on origin/main ($LINT_ROOT)." >&2
+                echo "       Push to coreseekdev/rust-perf-lint first; or pass --allow-tool-bump (audited)." >&2
+                exit 2
+            fi
+        fi
+    fi
+
+    # Optional hard pin in the host config:  [tool]\npin = "<full-or-short sha>"
+    local pin_cfg="${CONFIG:-$WORKSPACE/perf-lint.toml}"
+    if [[ -f "$pin_cfg" ]]; then
+        local pin head
+        pin="$(grep -E '^[[:space:]]*pin[[:space:]]*=' "$pin_cfg" 2>/dev/null | head -1 | sed 's/^[^=]*=[[:space:]]*"\{0,1\}//; s/"\{0,1\}[[:space:]]*$//')"
+        head="$(git -C "$LINT_ROOT" rev-parse HEAD 2>/dev/null || true)"
+        if [[ -n "$pin" && -n "$head" && "$head" != "$pin"* ]]; then
+            if [[ $ALLOW_TOOL_BUMP -eq 0 ]]; then
+                echo "[GATE] ERROR: lint tool HEAD $head != [tool] pin '$pin' in $pin_cfg." >&2
+                echo "       Update the pin together with the submodule bump, or pass --allow-tool-bump (audited)." >&2
+                exit 2
+            fi
+        fi
+    fi
+}
+
+check_policy_drift() {
+    # Fail when the lint policy files changed on this branch vs the merge-base
+    # with origin, unless explicitly acknowledged. Re-tiering crates, dropping
+    # strict entries, or re-baselining the ratchet are policy changes that
+    # deserve review — not silent edits buried in a large diff.
+    local base="$POLICY_BASE"
+    if [[ -z "$base" ]]; then
+        local cand
+        for cand in origin/main origin/master; do
+            if git -C "$WORKSPACE" rev-parse --verify --quiet "$cand" >/dev/null 2>&1; then
+                base="$(git -C "$WORKSPACE" merge-base HEAD "$cand" 2>/dev/null || true)"
+                break
+            fi
+        done
+    fi
+    [[ -z "$base" ]] && return 0
+    git -C "$WORKSPACE" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    git -C "$WORKSPACE" cat-file -e "$base" -- 2>/dev/null || return 0
+
+    local -a policy_files=()
+    [[ -f "$WORKSPACE/perf-lint.toml" ]] && policy_files+=("perf-lint.toml")
+    [[ -f "$WORKSPACE/config/workspace-lints.toml" ]] && policy_files+=("config/workspace-lints.toml")
+    if [[ -n "$BASELINE" ]]; then
+        local rel="$BASELINE"
+        if [[ "$BASELINE" = /* && "$BASELINE" == "$WORKSPACE"/* ]]; then
+            rel="${BASELINE#"$WORKSPACE"/}"
+        fi
+        policy_files+=("$rel")
+    fi
+
+    local changed=() f
+    for f in "${policy_files[@]:-}"; do
+        [[ -z "$f" ]] && continue
+        # Only edits to policies that already existed at the merge-base count
+        # as drift; the first introduction of a policy file is a feature.
+        if git -C "$WORKSPACE" cat-file -e "$base:$f" 2>/dev/null \
+            && ! git -C "$WORKSPACE" diff --quiet "$base" -- "$f" 2>/dev/null; then
+            changed+=("$f")
+        fi
+    done
+    if [[ ${#changed[@]} -gt 0 && $ALLOW_POLICY_EDIT -eq 0 ]]; then
+        echo "[GATE] ERROR: lint policy file(s) changed vs $base: ${changed[*]}" >&2
+        echo "       Re-tiering crates or moving the ratchet baseline is a policy change;" >&2
+        echo "       pass --allow-policy-edit after review to acknowledge it." >&2
+        exit 2
+    fi
+}
+
+if [[ $SELF_TEST -ne 1 ]]; then
+    check_tool_integrity
+    check_policy_drift
+fi
+
+# ---------------------------------------------------------------------------
 
 CLIPPY_STRICT_FLAGS=(
     -D clippy::perf
@@ -197,7 +314,7 @@ if [[ $SELF_TEST -eq 1 ]]; then
     echo "=== [SELF-TEST] L1 (negative): strict Clippy rejects synthetic anti-patterns ==="
     run_clippy_negative_fixture
 
-    echo "=== [SELF-TEST] L2: perf-lint AST linter tests (PERF001..PERF018 + config + ratchet) ==="
+    echo "=== [SELF-TEST] L2: perf-lint AST linter tests (PERF001..PERF019 + alias evasion + suppression ratchet + scope check + config + ratchet) ==="
     cargo test --manifest-path "$LINT_ROOT/Cargo.toml" -p perf-lint "${OFFLINE_FLAG[@]}"
 
     echo "=== [SELF-TEST] ALL PASSED ==="

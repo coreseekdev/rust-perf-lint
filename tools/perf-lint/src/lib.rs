@@ -1,9 +1,10 @@
-//! Project-agnostic AST-based high-performance Rust linter (`PERF001`..=`PERF018`).
+//! Project-agnostic AST-based high-performance Rust linter (`PERF001`..=`PERF019`).
 //!
 //! Complements Clippy's `disallowed-types` (which cannot match generic arguments such as
 //! `Rc<str>`, `Rc<Vec<T>>`, `Vec<Box<T>>`, or `HashMap<String, V>`) with exact `syn` AST
 //! checks, cache-line layout tag enforcement, loop/lookup/sort/UTF-8 traps, anti-bypass
-//! `#[allow]` detection, and optional ratchet-baseline support.
+//! `#[allow]` detection, alias-expansion bypass resistance, accounted suppressions, scope
+//! integrity checking, and optional ratchet-baseline support.
 
 pub mod config;
 pub mod rules;
@@ -158,4 +159,172 @@ pub fn lint_paths(
         all.append(&mut diags);
     }
     Ok(all)
+}
+
+/// Scope integrity check: a lint gate that only scans what the config lists
+/// can be defeated by re-pointing the config or by leaving a new crate
+/// unclassified. Every declared workspace member must be classified in
+/// `[tiers]` (strict / relaxed / excluded), tier entries must exist on disk,
+/// and a crate may not sit in two tiers at once.
+///
+/// Returns `Ok(())` or the list of violations found.
+pub fn scope_check(workspace_root: &Path, cfg: &ProjectConfig) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+
+    for p in cfg.tiers.strict.iter().chain(cfg.tiers.relaxed.iter()) {
+        if !workspace_root.join(p).exists() {
+            errors.push(format!(
+                "tier path '{p}' does not exist under the workspace (re-pointing tiers to shrink scope is a policy change)"
+            ));
+        }
+    }
+    for s in &cfg.tiers.strict {
+        if cfg.tiers.relaxed.contains(s) {
+            errors.push(format!("'{s}' is listed in both the strict and relaxed tiers"));
+        }
+    }
+
+    let manifest = workspace_root.join("Cargo.toml");
+    if manifest.is_file() {
+        let text = match fs::read_to_string(&manifest) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(format!("failed to read {}: {e}", manifest.display()));
+                return Err(errors);
+            }
+        };
+        let entries = parse_workspace_members(&text);
+        let members = expand_member_entries(workspace_root, &entries);
+        for m in members {
+            if !cfg.tiers.strict.contains(&m)
+                && !cfg.tiers.relaxed.contains(&m)
+                && !cfg.tiers.excluded.contains(&m)
+            {
+                errors.push(format!(
+                    "workspace member '{m}' is not classified in perf-lint.toml [tiers] (strict/relaxed/excluded) — unclassified crates escape the gate"
+                ));
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Extract the raw string entries of `[workspace] members = [...]` from a
+/// `Cargo.toml` (textual scan; supports single-line and multi-line arrays and
+/// inline `{ path = "..." }` tables, which reduce to the quoted strings).
+pub fn parse_workspace_members(manifest_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_workspace = false;
+    let mut in_members = false;
+    for line in manifest_text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_workspace = t == "[workspace]";
+            in_members = false;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("members") {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if rest.starts_with('[') {
+                    extract_quoted(rest, &mut out);
+                    in_members = !rest.contains(']');
+                    continue;
+                }
+            }
+        }
+        if in_members {
+            if t.starts_with(']') {
+                in_members = false;
+            }
+            extract_quoted(t, &mut out);
+        }
+    }
+    out
+}
+
+fn extract_quoted(s: &str, out: &mut Vec<String>) {
+    for (idx, piece) in s.split('"').enumerate() {
+        if idx % 2 == 1 && !piece.is_empty() {
+            out.push(piece.to_string());
+        }
+    }
+}
+
+/// Expand raw member entries (which may contain `*` glob segments such as
+/// `crates/*`) into sorted, workspace-relative directory paths that contain a
+/// `Cargo.toml`.
+pub fn expand_member_entries(workspace_root: &Path, entries: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.trim();
+        if e.contains('*') {
+            out.extend(expand_member_glob(workspace_root, e));
+        } else {
+            let p = workspace_root.join(e);
+            if p.join("Cargo.toml").is_file() || p.is_dir() {
+                out.push(normalize_rel(workspace_root, &p));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn expand_member_glob(workspace_root: &Path, pattern: &str) -> Vec<String> {
+    let segs: Vec<&str> = pattern.split('/').collect();
+    let mut results: Vec<PathBuf> = vec![workspace_root.to_path_buf()];
+    for seg in segs {
+        let mut next = Vec::new();
+        for base in &results {
+            if seg.contains('*') {
+                if let Ok(rd) = fs::read_dir(base) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if glob_seg_match(seg, &name) && entry.path().is_dir() {
+                            next.push(entry.path());
+                        }
+                    }
+                }
+            } else {
+                let p = base.join(seg);
+                if p.is_dir() {
+                    next.push(p);
+                }
+            }
+        }
+        results = next;
+    }
+    results
+        .iter()
+        .filter(|p| p.join("Cargo.toml").is_file())
+        .filter_map(|p| p.strip_prefix(workspace_root).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect()
+}
+
+fn glob_seg_match(seg: &str, name: &str) -> bool {
+    // Single `*` wildcard per segment is all cargo members need in practice.
+    if let Some((pre, post)) = seg.split_once('*') {
+        name.len() >= pre.len() + post.len() && name.starts_with(pre) && name.ends_with(post)
+    } else {
+        seg == name
+    }
+}
+
+fn normalize_rel(workspace_root: &Path, p: &Path) -> String {
+    p.strip_prefix(workspace_root)
+        .unwrap_or(p)
+        .to_string_lossy()
+        .replace('\\', "/")
 }

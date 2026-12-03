@@ -1,4 +1,9 @@
-use perf_lint::{lint_paths, Baseline, Diagnostic, ProjectConfig, Tier};
+// perf-lint itself is a batch CLI: every `eprintln!` here fires at most a few
+// times per process run (diagnostics to stderr), never in a hot path — exactly
+// the audited-exception shape the strict config intends.
+#![expect(clippy::disallowed_macros, reason = "batch CLI stderr reporting, not hot-path output")]
+
+use perf_lint::{lint_paths, scope_check, Baseline, Diagnostic, ProjectConfig, Tier};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -187,6 +192,25 @@ fn main() -> ExitCode {
         None => ProjectConfig::default(),
     };
 
+    // Scope integrity: refuse to scan when the config itself was re-pointed,
+    // double-tiered, or leaves workspace members unclassified. These are
+    // configuration-tamper signals, not findings — they fail in both modes.
+    if explicit_paths.is_empty() && resolved_cfg_path.is_some() {
+        match scope_check(&workspace, &cfg) {
+            Ok(()) => {}
+            Err(errors) => {
+                eprintln!("perf-lint scope integrity check failed:");
+                for e in &errors {
+                    eprintln!("  - {e}");
+                }
+                eprintln!(
+                    "classify every workspace member in perf-lint.toml [tiers] (strict/relaxed/excluded); re-tiering or re-pointing is a policy change requiring review"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+
     if let Some(t) = print_clippy_pkgs {
         let pkgs = match t {
             Tier::Strict => &cfg.clippy.strict_packages,
@@ -272,35 +296,48 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let effective_diags = if let Some(base_path) = baseline_path {
-        let raw = match fs::read_to_string(&base_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("failed to read baseline {}: {e}", base_path.display());
-                return ExitCode::from(2);
-            }
+    let has_baseline = baseline_path.is_some();
+    let (real_diags, suppressed_diags): (Vec<Diagnostic>, Vec<Diagnostic>) = {
+        let effective = if let Some(base_path) = baseline_path {
+            let raw = match fs::read_to_string(&base_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("failed to read baseline {}: {e}", base_path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let base: Baseline = match serde_json::from_str(&raw) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("failed to parse baseline {}: {e}", base_path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            base.filter_regressions(&all_diags)
+        } else {
+            all_diags
         };
-        let base: Baseline = match serde_json::from_str(&raw) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("failed to parse baseline {}: {e}", base_path.display());
-                return ExitCode::from(2);
-            }
-        };
-        base.filter_regressions(&all_diags)
-    } else {
-        all_diags
+        // Suppressed findings (`<RULE>-SUPPRESSED`) are accounted separately:
+        // visible in every report, ratcheted by the baseline, but never a
+        // surprise failure for code that already suppressed them before a
+        // baseline existed.
+        let is_supp = |d: &Diagnostic| d.rule.ends_with("-SUPPRESSED");
+        effective.into_iter().partition(|d| !is_supp(d))
     };
 
     let out = io::stdout();
     let mut handle = out.lock();
     let write_res = match format {
-        Format::Json => writeln!(
-            handle,
-            "{}",
-            serde_json::to_string_pretty(&effective_diags).expect("serialize diagnostics")
-        ),
-        Format::Text => print_text_report(&mut handle, &effective_diags),
+        Format::Json => {
+            let mut all_out = real_diags.clone();
+            all_out.extend(suppressed_diags.iter().cloned());
+            writeln!(
+                handle,
+                "{}",
+                serde_json::to_string_pretty(&all_out).expect("serialize diagnostics")
+            )
+        }
+        Format::Text => print_text_report(&mut handle, &real_diags, &suppressed_diags),
     };
     if let Err(e) = write_res {
         if e.kind() != io::ErrorKind::BrokenPipe {
@@ -309,47 +346,71 @@ fn main() -> ExitCode {
         }
     }
 
-    if mode == Mode::Enforce && !effective_diags.is_empty() {
+    if mode == Mode::Enforce
+        && (!real_diags.is_empty() || (has_baseline && !suppressed_diags.is_empty()))
+    {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     }
 }
 
-fn print_text_report(w: &mut impl Write, diags: &[Diagnostic]) -> io::Result<()> {
+fn print_text_report(
+    w: &mut impl Write,
+    diags: &[Diagnostic],
+    suppressed: &[Diagnostic],
+) -> io::Result<()> {
     if diags.is_empty() {
         writeln!(w, "perf-lint: 0 violations")?;
-        return Ok(());
+    } else {
+        let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut by_crate: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in diags {
+            *by_rule.entry(&d.rule).or_insert(0) += 1;
+            let mut parts = d.file.split('/');
+            let first = parts.next().unwrap_or("");
+            let second = parts.next().unwrap_or("");
+            let key = if first == "crates" && !second.is_empty() {
+                second
+            } else {
+                first
+            };
+            *by_crate.entry(key).or_insert(0) += 1;
+        }
+
+        writeln!(w, "=== perf-lint summary: {} violations ===", diags.len())?;
+        writeln!(w, "By rule:")?;
+        for (rule, cnt) in &by_rule {
+            writeln!(w, "  {rule:<10} {cnt:>5}")?;
+        }
+        writeln!(w, "By crate:")?;
+        for (krate, cnt) in &by_crate {
+            writeln!(w, "  {krate:<24} {cnt:>5}")?;
+        }
+        writeln!(w)?;
+        for d in diags {
+            writeln!(w, "{}:{}: [{}] {}", d.file, d.line, d.rule, d.message)?;
+            writeln!(w, "  help: {}", d.help)?;
+        }
     }
 
-    let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut by_crate: BTreeMap<&str, usize> = BTreeMap::new();
-    for d in diags {
-        *by_rule.entry(&d.rule).or_insert(0) += 1;
-        let mut parts = d.file.split('/');
-        let first = parts.next().unwrap_or("");
-        let second = parts.next().unwrap_or("");
-        let key = if first == "crates" && !second.is_empty() {
-            second
-        } else {
-            first
-        };
-        *by_crate.entry(key).or_insert(0) += 1;
-    }
-
-    writeln!(w, "=== perf-lint summary: {} violations ===", diags.len())?;
-    writeln!(w, "By rule:")?;
-    for (rule, cnt) in &by_rule {
-        writeln!(w, "  {rule:<10} {cnt:>5}")?;
-    }
-    writeln!(w, "By crate:")?;
-    for (krate, cnt) in &by_crate {
-        writeln!(w, "  {krate:<24} {cnt:>5}")?;
-    }
-    writeln!(w)?;
-    for d in diags {
-        writeln!(w, "{}:{}: [{}] {}", d.file, d.line, d.rule, d.message)?;
-        writeln!(w, "  help: {}", d.help)?;
+    if !suppressed.is_empty() {
+        writeln!(
+            w,
+            "=== perf-lint: {} suppressed findings (accounted, ratcheted via baseline) ===",
+            suppressed.len()
+        )?;
+        let mut by_rule: BTreeMap<&str, usize> = BTreeMap::new();
+        for d in suppressed {
+            *by_rule.entry(d.rule.strip_suffix("-SUPPRESSED").unwrap_or(&d.rule)).or_insert(0) += 1;
+        }
+        for (rule, cnt) in &by_rule {
+            writeln!(w, "  {rule:<10} {cnt:>5} (suppressed)")?;
+        }
+        for d in suppressed {
+            writeln!(w, "{}:{}: [{}] {}", d.file, d.line, d.rule, d.message)?;
+            writeln!(w, "  help: {}", d.help)?;
+        }
     }
     Ok(())
 }

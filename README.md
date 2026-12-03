@@ -7,7 +7,7 @@ Shared high-performance Rust lint rules, AST checker, compile-time cache-line/st
 | Layer | Component | Purpose |
 |---|---|---|
 | **L1** | `config/{strict,relaxed}/clippy.toml` + `config/workspace-lints.toml` | Native Clippy enforcement: bans `Rc`/`Arc`/`RefCell`/SipHash `HashMap`/`LinkedList`/`Box::leak`/`BufRead::lines`/`dbg!`/`eprintln!`, enforces `result_large_err` (64B), `assigning_clones`, `trivially_copy_pass_by_ref` (16B), `format_push_string`, `redundant_clone`, `vec_box`, and `#[expect(..., reason = "...")]` anti-bypass. |
-| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF018`: `Rc<str>`, double indirection, `Rc<RefCell>`, scattered `Vec<Box>`/`Map<_,Rc>` (use Arena), `Box<SmallType>` (keep on stack), `Map<String,_>`, hot-loop regex/stdio/format traps, throwaway lookup allocs, `Vec::remove(0)`, allocating `sort_by_key`, UTF-8 `Vec<char>`/`chars().nth()`, case-folding comparisons, large `#[inline(always)]`, and `@hot-layout` cache-line tags. Built-in ratchet baseline engine. |
+| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF019` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted, and the gate checks config scope/tamper. Covers: `Rc<str>`, double indirection, `Rc<RefCell>`, scattered `Vec<Box>`/`Map<_,Rc>` (use Arena), `Box<SmallType>` (keep on stack), `Map<String,_>`, hot-loop regex/stdio/format traps, throwaway lookup allocs, `Vec::remove(0)`, allocating `sort_by_key`, UTF-8 `Vec<char>`/`chars().nth()`, case-folding comparisons, large `#[inline(always)]`, and `@hot-layout` cache-line tags. Built-in ratchet baseline engine. |
 | **L3** | `crates/perf-guard` (`#![no_std]` + `alloc`, 0 deps) | Compile-time `assert_cache_line_aligned!`, `assert_cache_line_packed!`, `assert_stack_object!`, `CacheLineAligned<T>`, and drop-freed `DenseArena<T>`, `PoolArena<T>`, `StringArena` (4-byte `SymId` / `Handle<T>`). |
 | **L4** | `scripts/type-size-audit.sh` | Nightly `-Zprint-type-sizes` Top-N size, cache-line count, and padding audit. |
 
@@ -23,6 +23,8 @@ Shared high-performance Rust lint rules, AST checker, compile-time cache-line/st
    [tiers]
    strict = ["crates/my-vm", "crates/my-ir", "crates/my-parser"]
    relaxed = ["crates/my-cli"]
+   # Deliberately outside the gate (must list everything not strict/relaxed):
+   excluded = ["crates/my-scaffolding"]
 
    [clippy]
    strict_packages = ["my-vm", "my-ir", "my-parser"]
@@ -31,6 +33,10 @@ Shared high-performance Rust lint rules, AST checker, compile-time cache-line/st
    [rules]
    extra_small_types = ["Value", "NodeId"]
    inline_always_max_lines = 25
+
+   # Optional hard pin of the tool checkout (anti-tamper):
+   # [tool]
+   # pin = "ab6bd18b064d80a846ac6ac623d6e08bc3ac953e"
    ```
 
 3. (Optional) Depend on `perf-guard` (zero dependencies, `no_std` + `wasm32`-safe):
@@ -51,5 +57,25 @@ Shared high-performance Rust lint rules, AST checker, compile-time cache-line/st
    # Enforce in CI (or ratchet against a baseline JSON)
    bash tools/rust-perf-lint/scripts/perf-lint.sh --workspace . --mode enforce --tier strict
    ```
+
+5. Anti-gaming defaults (bypass resistance):
+   - **Class-unified rules**: all six `{Rc,Arc,Box} × {str,String}` shapes share
+     `PERF001` — swapping `Rc<str>` → `Box<str>` cannot reduce counts; the only
+     accepted fix is interning (`perf_guard::StringArena` + `SymId`).
+   - **Alias expansion**: file-local `type` aliases and `use ... as` renames of
+     classified pointer types are expanded before matching (`PERF019` flags the
+     alias definition itself).
+   - **Accounted suppressions**: `perf-lint:expect(RULE, reason = "...")` shows
+     up as `<RULE>-SUPPRESSED` in every report and is held by the ratchet
+     baseline — new suppressions beyond baseline fail the gate.
+   - **Scope integrity**: every workspace member must be classified in
+     `perf-lint.toml` `[tiers]` (strict / relaxed / excluded); re-pointing a
+     tier at a missing path or double-tiering fails with exit 2.
+   - **Policy + tool tamper guard**: the gate refuses to run from a dirty or
+     locally-committed lint-tool checkout, and fails when `perf-lint.toml` /
+     the baseline changed vs the merge-base. Overrides are explicit and loud:
+     `--allow-dirty-tool`, `--allow-tool-bump`, `--allow-policy-edit`.
+     For CI, run the gate from a separate controlled clone of this repo rather
+     than from the host's own submodule (see docs/PERF-LINT-GUIDE.md §L2.5).
 
 See [docs/PERF-LINT-GUIDE.md](docs/PERF-LINT-GUIDE.md) for the complete rule catalog, migration recipes, and TBD roadmap (Dylint / allocation budget gate).

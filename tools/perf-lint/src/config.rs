@@ -24,6 +24,12 @@ pub struct TiersConfig {
     /// Workspace-relative directories subject to relaxed AST rules.
     #[serde(default)]
     pub relaxed: Vec<String>,
+    /// Workspace-relative directories deliberately outside the gate (test
+    /// scaffolding, thin host bindings, vendored code). Declaring them here
+    /// is required by the scope integrity check so a new crate cannot
+    /// silently escape the gate by simply not being classified.
+    #[serde(default)]
+    pub excluded: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

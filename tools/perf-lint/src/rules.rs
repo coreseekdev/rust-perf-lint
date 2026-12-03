@@ -1,6 +1,18 @@
-//! AST rule visitors implementing `PERF001`..=`PERF018`.
+//! AST rule visitors implementing `PERF001`..=`PERF019`.
+//!
+//! Bypass resistance is built into the matcher design:
+//! - The whole heap-string class (`{Rc,Arc,Box} x {str,String}`) shares ONE
+//!   rule id (`PERF001`), so swapping between class members (`Rc<str>` ->
+//!   `Box<str>`) cannot reduce violation counts.
+//! - File-local `type` aliases and import renames of pointer types are
+//!   expanded back to their canonical form at every use site (`PERF019`
+//!   additionally flags the alias definition itself).
+//! - Suppressions via `perf-lint:expect(..., reason)` are not hidden: they are
+//!   reported as `<RULE>-SUPPRESSED` pseudo-findings that the ratchet baseline
+//!   holds, so adding new suppressions is itself a regression.
 
 use crate::{Diagnostic, RulesConfig, Tier};
+use std::collections::BTreeMap;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{
@@ -101,6 +113,8 @@ pub fn check_file(
         || source.contains("assert_cache_line_packed_relaxed!")
         || source.contains("size_of::<");
 
+    let (type_aliases, import_renames) = collect_aliases(ast);
+
     let mut visitor = PerfVisitor {
         file,
         lines: &lines,
@@ -108,6 +122,8 @@ pub fn check_file(
         include_tests,
         rules_cfg,
         has_layout_assert,
+        type_aliases: &type_aliases,
+        import_renames: &import_renames,
         in_fn_sig: false,
         loop_depth: 0,
         in_cold_err: false,
@@ -124,6 +140,8 @@ struct PerfVisitor<'a> {
     include_tests: bool,
     rules_cfg: &'a RulesConfig,
     has_layout_assert: bool,
+    type_aliases: &'a BTreeMap<String, Type>,
+    import_renames: &'a BTreeMap<String, String>,
     in_fn_sig: bool,
     loop_depth: usize,
     in_cold_err: bool,
@@ -136,13 +154,13 @@ impl<'a> PerfVisitor<'a> {
             let Some(text) = self.lines.get(idx) else {
                 return false;
             };
-            let marker = if let Some(pos) = text.find("perf-lint:expect(") {
-                Some(&text[pos + "perf-lint:expect(".len()..])
-            } else if let Some(pos) = text.find("rtcl-lint:expect(") {
-                Some(&text[pos + "rtcl-lint:expect(".len()..])
-            } else {
-                None
-            };
+            let marker = text
+                .find("perf-lint:expect(")
+                .map(|pos| &text[pos + "perf-lint:expect(".len()..])
+                .or_else(|| {
+                    text.find("rtcl-lint:expect(")
+                        .map(|pos| &text[pos + "rtcl-lint:expect(".len()..])
+                });
             let Some(rest) = marker else {
                 return false;
             };
@@ -164,14 +182,26 @@ impl<'a> PerfVisitor<'a> {
     }
 
     fn emit(&mut self, line: usize, rule: &str, message: impl Into<String>, help: impl Into<String>) {
+        let message = message.into();
         if self.is_suppressed(line, rule) {
+            // Suppressions are accounted, not hidden: they surface as a
+            // `<RULE>-SUPPRESSED` pseudo-finding that the ratchet baseline
+            // holds, so spraying suppressions with plausible-sounding reasons
+            // is itself a countable regression.
+            self.diagnostics.push(Diagnostic {
+                file: self.file.to_string(),
+                line,
+                rule: format!("{rule}-SUPPRESSED"),
+                message,
+                help: "suppressed via perf-lint:expect(..., reason) — recorded in the ratchet baseline; exceeding the baseline's suppression count fails the gate".into(),
+            });
             return;
         }
         self.diagnostics.push(Diagnostic {
             file: self.file.to_string(),
             line,
             rule: rule.to_string(),
-            message: message.into(),
+            message,
             help: help.into(),
         });
     }
@@ -337,10 +367,34 @@ impl<'a> PerfVisitor<'a> {
     }
 
     fn inspect_type_path(&mut self, tp: &TypePath) {
-        let Some(seg) = tp.path.segments.last() else {
+        // Expand file-local type aliases (`type N = Box<str>`) and import
+        // renames (`use std::rc::Rc as Shared`) back to their canonical form
+        // so aliasing cannot hide banned types from the matchers below. The
+        // diagnostic line stays on the use site, not the alias definition.
+        let mut resolved = tp;
+        // Chain depth is capped: real-world alias chains are short, and the
+        // cap keeps pathological alias cycles bounded.
+        for _ in 0..4 {
+            let Some(ident) = last_ident(&resolved.path) else {
+                break;
+            };
+            let Some(target) = self.type_aliases.get(&ident) else {
+                break;
+            };
+            match target {
+                Type::Path(next) => {
+                    resolved = next;
+                }
+                _ => break,
+            }
+        }
+        let Some(seg) = resolved.path.segments.last() else {
             return;
         };
-        let outer = seg.ident.to_string();
+        let mut outer = seg.ident.to_string();
+        if let Some(canonical) = self.import_renames.get(&outer) {
+            outer = canonical.clone();
+        }
         let line = tp.span().start().line;
 
         // PERF007: explicit std::collections::{HashMap, HashSet, LinkedList}
@@ -411,27 +465,30 @@ impl<'a> PerfVisitor<'a> {
             }
         }
 
-        // PERF001 / PERF002 / PERF005: Box<...>
+        // PERF001 (heap-string class) / PERF002 / PERF005: Box<...>
+        //
+        // `Box<str>` / `Box<String>` share the PERF001 rule id with
+        // `Rc<str>` / `Arc<str>` / `Rc<String>` / `Arc<String>` on purpose:
+        // a swap between members of the heap-string class (e.g. the classic
+        // `Rc<str>` -> `Box<str>` rewrite that only silences the lint without
+        // removing the heap allocation or the indirection) keeps the count
+        // flat and can never look like progress. The only real fix is
+        // interning (`perf_guard::StringArena` + 4-byte `SymId`).
         if outer == "Box" {
             if let Some(inner_name) = first_type_ident(type_args[0]) {
-                if inner_name == "str" && self.tier == Tier::Strict {
+                if matches!(inner_name.as_str(), "str" | "String") {
                     self.emit(
                         line,
                         "PERF001",
-                        "`Box<str>` still pays 16B fat-ptr + per-string heap alloc + full copy on clone",
-                        "recommended: store identifiers in `perf_guard::StringArena` and pass 4-byte `perf_guard::SymId` (or borrow `&str`)",
+                        format!("`Box<{inner_name}>` is in the same heap-string class as `Rc<str>`/`Arc<str>`: still pays 16B fat-ptr + per-string heap alloc + full copy on clone"),
+                        "recommended: store identifiers in `perf_guard::StringArena` and pass 4-byte `perf_guard::SymId` (single contiguous buffer, O(1) u32 eq, freed on Drop), or borrow `&str`",
                     );
-                } else if inner_name == "Vec" || inner_name == "String" {
-                    let hint = if inner_name == "String" {
-                        "recommended: use `perf_guard::StringArena` + 4-byte `SymId`, or `String` / `&str` directly"
-                    } else {
-                        "use `Vec<T>` / `Box<[T]>` directly"
-                    };
+                } else if inner_name == "Vec" {
                     self.emit(
                         line,
                         "PERF002",
-                        format!("`Box<{inner_name}>` creates needless double heap indirection"),
-                        hint,
+                        "`Box<Vec<T>>` creates needless double heap indirection",
+                        "use `Vec<T>` / `Box<[T]>` directly",
                     );
                 }
             }
@@ -569,6 +626,42 @@ impl<'a> PerfVisitor<'a> {
             );
         }
     }
+
+    /// PERF019: a `type` alias that resolves (possibly through a chain) to a
+    /// banned heap-string type. The definition itself is flagged in addition
+    /// to every use site (which is flagged as `PERF001` after alias
+    /// expansion), so introducing an alias is a violation, not a clean bypass.
+    fn check_heap_str_alias(&mut self, node: &syn::ItemType) {
+        let name = node.ident.to_string();
+        let mut cur: &Type = &node.ty;
+        let mut depth = 0usize;
+        let mut found: Option<(String, String)> = None;
+        loop {
+            if let Some(class) = heap_string_class(cur) {
+                found = Some(class);
+                break;
+            }
+            if depth >= 4 {
+                break;
+            }
+            let Some(next_ident) = first_type_ident(cur) else {
+                break;
+            };
+            let Some(next) = self.type_aliases.get(&next_ident) else {
+                break;
+            };
+            cur = next;
+            depth += 1;
+        }
+        if let Some((outer, inner)) = found {
+            self.emit(
+                node.ident.span().start().line,
+                "PERF019",
+                format!("type alias `{name}` resolves to banned heap-string type `{outer}<{inner}>` — an alias does not bypass PERF001"),
+                "recommended: store identifiers in `perf_guard::StringArena` and pass 4-byte `perf_guard::SymId`, or borrow `&str`",
+            );
+        }
+    }
 }
 
 impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
@@ -621,6 +714,14 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
         self.check_attrs(&node.attrs);
         self.check_hot_layout_attrs(&node.ident.to_string(), node.ident.span().start().line, &node.attrs);
         visit::visit_item_struct(self, node);
+    }
+
+    fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+        if !self.include_tests && is_cfg_test(&node.attrs) {
+            return;
+        }
+        self.check_heap_str_alias(node);
+        visit::visit_item_type(self, node);
     }
 
     fn visit_item_enum(&mut self, node: &'ast ItemEnum) {
@@ -866,6 +967,122 @@ fn first_type_ident(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(tp) => last_ident(&tp.path),
         _ => None,
+    }
+}
+
+/// The heap-string equivalence class: every member is a per-string heap
+/// allocation behind a pointer, differing only in refcount vs exclusive
+/// ownership. They all share rule id `PERF001` so intra-class swaps
+/// (`Rc<str>` -> `Box<str>` etc.) cannot reduce violation counts.
+fn heap_string_class(ty: &Type) -> Option<(String, String)> {
+    let Type::Path(tp) = ty else {
+        return None;
+    };
+    let seg = tp.path.segments.last()?;
+    let outer = seg.ident.to_string();
+    if !matches!(outer.as_str(), "Rc" | "Arc" | "Box") {
+        return None;
+    }
+    let PathArguments::AngleBracketed(args) = &seg.arguments else {
+        return None;
+    };
+    let inner = args.args.iter().find_map(|a| match a {
+        GenericArgument::Type(t) => Some(t),
+        _ => None,
+    })?;
+    let inner_name = first_type_ident(inner)?;
+    if matches!(inner_name.as_str(), "str" | "String") {
+        Some((outer, inner_name))
+    } else {
+        None
+    }
+}
+
+/// Pre-pass collecting file-local, non-generic `type X = ...` aliases and
+/// import renames of the pointer/container types the rules classify
+/// (e.g. `use std::rc::Rc as Shared`). Aliasing is the cheapest way to hide a
+/// banned type from a name-based AST matcher, so the visitor expands both
+/// back to their canonical form at every use site (`PERF019` additionally
+/// flags the alias definition itself).
+fn collect_aliases(file: &syn::File) -> (BTreeMap<String, Type>, BTreeMap<String, String>) {
+    let mut type_aliases = BTreeMap::new();
+    let mut import_renames = BTreeMap::new();
+    walk_alias_items(&file.items, &mut type_aliases, &mut import_renames);
+    (type_aliases, import_renames)
+}
+
+fn walk_alias_items(
+    items: &[syn::Item],
+    type_aliases: &mut BTreeMap<String, Type>,
+    import_renames: &mut BTreeMap<String, String>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Type(it) => {
+                // Generic aliases would need parameter substitution; concrete
+                // aliases are the realistic evasion shape.
+                if it.generics.params.is_empty() {
+                    type_aliases.insert(it.ident.to_string(), *it.ty.clone());
+                }
+            }
+            syn::Item::Use(u) => {
+                let mut prefix = Vec::new();
+                collect_use_renames(&u.tree, &mut prefix, import_renames);
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, content)) = &m.content {
+                    // Descend into every inline module, including
+                    // `#[cfg(test)]` ones: an alias hidden there must not
+                    // become a blind spot.
+                    walk_alias_items(content, type_aliases, import_renames);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_use_renames(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    import_renames: &mut BTreeMap<String, String>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use_renames(&p.tree, prefix, import_renames);
+        }
+        UseTree::Name(n) => {
+            // Plain binding `use std::rc::Rc;` — bound name == original name.
+            let _ = prefix;
+            record_import_rename(&n.ident.to_string(), &n.ident.to_string(), import_renames);
+        }
+        UseTree::Rename(r) => {
+            // `use std::rc::Rc as Shared` — original in `ident`, bound name in
+            // `rename`. Renaming must not launder the classified type name.
+            let _ = prefix;
+            record_import_rename(&r.ident.to_string(), &r.rename.to_string(), import_renames);
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                let mut sub = prefix.clone();
+                collect_use_renames(item, &mut sub, import_renames);
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
+}
+
+fn record_import_rename(
+    original_name: &str,
+    bound_name: &str,
+    import_renames: &mut BTreeMap<String, String>,
+) {
+    if matches!(
+        original_name,
+        "Rc" | "Arc" | "Box" | "Vec" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "LinkedList"
+    ) {
+        import_renames.insert(bound_name.to_string(), original_name.to_string());
     }
 }
 

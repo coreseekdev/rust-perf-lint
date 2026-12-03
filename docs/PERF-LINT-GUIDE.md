@@ -37,8 +37,8 @@ Clippy 的 `disallowed-types` 无法匹配泛型实参，也无法感知项目�
 
 | 规则 | 拦截模式 | 正确替代 |
 |---|---|---|
-| `PERF001` | `Rc<str>`, `Arc<str>`, `Rc<String>`, `Arc<String>` | `perf_guard::StringArena` + 4B `SymId` 或 `&str` |
-| `PERF002` | `Rc<Vec<T>>`, `Arc<Vec<T>>`, `Box<Vec<T>>`, `Box<String>`, `Rc<Box<T>>` | `Rc<[T]>`, `Box<[T]>`, `Vec<T>`, 或 Arena `(off, len)` |
+| `PERF001` | **堆字符串等价类**：`{Rc,Arc,Box} × {str,String}` 全部六个组合共用同一规则号（`Rc<str>`, `Arc<str>`, `Rc<String>`, `Arc<String>`, `Box<str>`, `Box<String>`；不分 tier） | `perf_guard::StringArena` + 4B `SymId` 或 `&str` |
+| `PERF002` | `Rc<Vec<T>>`, `Arc<Vec<T>>`, `Box<Vec<T>>`, `Rc<Box<T>>` | `Rc<[T]>`, `Box<[T]>`, `Vec<T>`, 或 Arena `(off, len)` |
 | `PERF003` | `Rc<RefCell<T>>`, `Arc<Mutex<T>>`, `Arc<RwLock<T>>`（Strict） | 拆分所有权字段，或 `PoolArena<T>` + 4B `Handle<T>` |
 | `PERF004` | `Vec<Box<T>>`, `Vec<Rc<T>>`, `SmallVec<[Box<T>; N]>`, `*Map<_, Box<V>>`, `*Map<_, Rc<V>>`（排除 `dyn Trait`） | **Arena / 内存池**：`DenseArena<T>` / `PoolArena<T>` + 4B `Handle<T>` |
 | `PERF005` | `Box<u64>`, `Box<Option<SymId>>`, `Box<(u32,u32)>`, `Box::new(literal)` | **小对象栈上存储**：直接值语义或内联字段（≤ 64B） |
@@ -55,11 +55,39 @@ Clippy 的 `disallowed-types` 无法匹配泛型实参，也无法感知项目�
 | `PERF016` | `.chars().collect::<Vec<char>>()`（4× UTF-8 堆膨胀）与循环内 `.chars().nth(...)`（O(N²) 重复扫描） | 直接流式迭代 `.bytes()` / `.chars()` / `.char_indices()` |
 | `PERF017` | `.to_lowercase() == ...` / `.to_ascii_uppercase() != ...` 仅为比较做堆分配 | 改用零分配 `.eq_ignore_ascii_case(...)` 或预归一化一次 |
 | `PERF018` | 超过 25 行的大函数标注 `#[inline(always)]`（撑大 i-cache 与 wasm 576KiB shadow stack） | 改用 `#[inline]` 或把慢路径拆为 `#[cold] #[inline(never)]` |
+| `PERF019` | `type` 别名解析到堆字符串等价类（含别名链），文件内所有模块（含 `#[cfg(test)]`）的别名与 `use ... as` 重命名导入均会被展开回原类型后再匹配 | 别名不是豁免手段：直接按 `PERF001` 建议整改 |
 
 行内结构化豁免（仅在确有必要时使用，必须带非空 `reason`）：
 ```rust
 // perf-lint:expect(PERF001, reason = "temporary compatibility bridge during oo refactor")
 ```
+豁免会被**记账而非隐藏**：以 `<RULE>-SUPPRESSED` 伪条目出现在每份报告里，并进入 ratchet baseline——超过基线新增豁免同样使 gate 失败。
+
+### L2.5：防糊弄门禁（gate 反规避设计）
+
+目标是让"绕过校验"的收益归零。威胁模型与对应机制：
+
+| 糊弄手法 | 机制 |
+|---|---|
+| 等价类内换型（`Rc<str>` → `Box<str>` 只消除引用计数，堆分配依旧） | 全类共用 `PERF001` 规则号，换型计数不变，永不显示为进展；且 `Box<str>` 在 relaxed tier 同样命中 |
+| `type N = Box<str>` 别名隐藏 | 文件级别名预扫描 + 使用点展开（`PERF019` + `PERF001` 双重命中，含别名链与 `#[cfg(test)]` 内模块） |
+| `use std::rc::Rc as Foo` 导入重命名 | `use` 树预扫描，按原始名归类、绑定名回填，使用点照常命中 |
+| 喷 `perf-lint:expect(..., reason)` 豁免 | 豁免记账 + baseline 棘轮：新增豁免即回归 |
+| 新建/移动 crate 逃出 tier 覆盖 | scope integrity check：workspace 全部 members 必须归类到 strict/relaxed/excluded；tier 指向不存在的路径、一 crate 双 tier 均为配置错误（exit 2） |
+| 改 `perf-lint.toml` 降 tier、重置 ratchet baseline | `perf-lint.sh --policy-guard`（默认开启）：策略文件相对 merge-base 有改动即失败，需 `--allow-policy-edit` 显式确认；新增策略文件不算 drift |
+| 本地改弱 lint 工具（它是 submodule，gate 自己住在里面） | `perf-lint.sh` 启动即检查工具 checkout：dirty（`--allow-dirty-tool` 可越）或 HEAD 含 origin/main 之外的提交（`--allow-tool-bump` 可越）均失败；宿主可在 `[tool] pin = "<sha>"` 钉死工具版本 |
+| 干脆不跑 gate | 文档级防线：CI 必须从**独立克隆**（非宿主内 submodule）调用本脚本运行 enforce——见下 |
+
+**CI 部署建议（消除"既当运动员又当裁判"）**：gate 脚本与工具同库，攻击者理论上可整体替换。CI 应在独立目录维护一份受控的 rust-perf-lint 克隆（`git pull` 后按上面完整性检查运行）：
+
+```bash
+# 在受控目录（非宿主仓库内）执行：
+bash /opt/rust-perf-lint/scripts/perf-lint.sh \
+    --workspace "$CI_PROJECT_DIR" --mode enforce --tier all \
+    --baseline "$CI_PROJECT_DIR/perf-lint-baseline.json"
+```
+
+**残留风险（已知、暂接受）**：跨文件的类型别名（工具是单文件 AST 分析）只在使用文件本文件内解析；newtype 包装（`struct W(Box<Node>)`）对 `PERF004` 仍有一跳逃逸空间；`#[path]` 从 tier 外引入文件不在扫描范围。这些出现在报告中的人工 review 环节兜底。
 
 ### L3：编译期布局断言与零泄漏 Arena（`crates/perf-guard`，`#![no_std]` + 零依赖）
 
@@ -120,7 +148,7 @@ bash judge/gates/type-size-audit.sh rtcl-vm 30
 ## 5. 后续演进（TBD，暂不落地）
 
 - **Dylint（`rustc_middle::ty::Ty` 编译器插件自定义 Lint）— TBD**：
-  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF018`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
+  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF019`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
   - **未来解锁能力**：若后续需要按真实编译期 `size_of::<T>()` 拦截任意自定义小结构体的 `Box<SmallStruct>`，或按 trait 自动约束所有实现满足 `align_of::<T>() >= 64`，再引入 Dylint 作为 L2-B 补强层。
 - **L4 运行期分配预算门禁（Allocation Budget Gate）— TBD**：
   - 将 `specs/PERFARCH-2026-12.md` 的 `#[global_allocator]` 计数探针固化到 `judge/gates/`，对 `expr100k`、`ensloop`、`list160k_int`、`oo1000` 等核心负载设 `allocs/op` 红线，在 OO 与值表示重构收敛后确立基线。
