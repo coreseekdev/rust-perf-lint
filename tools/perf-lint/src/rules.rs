@@ -1020,7 +1020,23 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
             );
         }
 
-        visit::visit_expr_method_call(self, node);
+        let enters_cold_sink = self
+            .rules_cfg
+            .extra_cold_callees
+            .iter()
+            .any(|c| c == method.as_str());
+        if enters_cold_sink {
+            // Only the sink's arguments are cold — visit receiver outside cold_sink_depth.
+            visit::visit_expr(self, &node.receiver);
+            let prev_sink = self.cold_sink_depth;
+            self.cold_sink_depth += 1;
+            for arg in &node.args {
+                visit::visit_expr(self, arg);
+            }
+            self.cold_sink_depth = prev_sink;
+        } else {
+            visit::visit_expr_method_call(self, node);
+        }
     }
 
     fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {

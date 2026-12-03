@@ -770,19 +770,24 @@ fn scope_check_requires_every_member_classified() {
 #[test]
 fn perf012_extra_cold_callees_exempt_sink_arguments() {
     let src = r#"
-        fn bad(m: &FxHashMap<String, u32>, k: &str) {
+        struct Diag;
+        impl Diag {
+            fn record(&self, _: &str) {}
+        }
+        fn bad(m: &FxHashMap<String, u32>, d: &Diag) {
             for i in 0..3 {
                 let _ = format!("hot {}", i);
                 report_sink(m, &format!("sink {}", i));
+                d.record(&format!("method sink {}", i));
             }
         }
         fn report_sink(_: &FxHashMap<String, u32>, _: &str) {}
     "#;
     let no_cfg = lint_source("fixture.rs", src, Tier::Strict, false).unwrap();
-    assert_eq!(no_cfg.iter().filter(|d| d.rule == "PERF012").count(), 2);
+    assert_eq!(no_cfg.iter().filter(|d| d.rule == "PERF012").count(), 3);
 
     let cfg = RulesConfig {
-        extra_cold_callees: vec!["report_sink".to_string()],
+        extra_cold_callees: vec!["report_sink".to_string(), "record".to_string()],
         ..RulesConfig::default()
     };
     let with_cfg = lint_source_with_rules("fixture.rs", src, Tier::Strict, false, &cfg).unwrap();
