@@ -316,34 +316,37 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    if let Some(out_path) = write_baseline_path {
-        let base = Baseline::from_diagnostics(&all_diags);
-        let json = serde_json::to_string_pretty(&base).expect("serialize baseline");
-        if let Err(e) = fs::write(&out_path, json) {
-            eprintln!("failed to write baseline {}: {e}", out_path.display());
-            return ExitCode::from(2);
+    if write_baseline_path.is_some() || write_suppressions_path.is_some() {
+        let mut failed = false;
+        if let Some(out_path) = &write_suppressions_path {
+            let index = SuppressionIndex::from_diagnostics(&all_diags);
+            let json = serde_json::to_string_pretty(&index).expect("serialize suppression index");
+            if let Err(e) = fs::write(out_path, json) {
+                eprintln!("failed to write suppression index {}: {e}", out_path.display());
+                failed = true;
+            } else {
+                eprintln!(
+                    "wrote suppression index ({} entries) to {}",
+                    index.suppressions.len(),
+                    out_path.display()
+                );
+            }
         }
-        eprintln!(
-            "wrote baseline ({} total findings) to {}",
-            all_diags.len(),
-            out_path.display()
-        );
-        return ExitCode::SUCCESS;
-    }
-
-    if let Some(out_path) = write_suppressions_path {
-        let index = SuppressionIndex::from_diagnostics(&all_diags);
-        let json = serde_json::to_string_pretty(&index).expect("serialize suppression index");
-        if let Err(e) = fs::write(&out_path, json) {
-            eprintln!("failed to write suppression index {}: {e}", out_path.display());
-            return ExitCode::from(2);
+        if let Some(out_path) = &write_baseline_path {
+            let base = Baseline::from_diagnostics(&all_diags);
+            let json = serde_json::to_string_pretty(&base).expect("serialize baseline");
+            if let Err(e) = fs::write(out_path, json) {
+                eprintln!("failed to write baseline {}: {e}", out_path.display());
+                failed = true;
+            } else {
+                eprintln!(
+                    "wrote baseline ({} total findings) to {}",
+                    all_diags.len(),
+                    out_path.display()
+                );
+            }
         }
-        eprintln!(
-            "wrote suppression index ({} entries) to {}",
-            index.suppressions.len(),
-            out_path.display()
-        );
-        return ExitCode::SUCCESS;
+        return if failed { ExitCode::from(2) } else { ExitCode::SUCCESS };
     }
 
     if let Some(ref idx_path) = suppressions_path {
