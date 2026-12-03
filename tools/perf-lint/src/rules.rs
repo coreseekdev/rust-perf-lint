@@ -186,12 +186,16 @@ impl<'a> PerfVisitor<'a> {
         if line == 0 {
             return None;
         }
-        // Support inline comment on the same line or immediately preceding line.
-        if let Some(reason) = check_line(line - 1) {
-            return Some(reason);
-        }
-        if line >= 2 {
-            return check_line(line - 2);
+        // Support the marker on the flagged line itself or up to three lines
+        // above it — stacked `perf-lint:expect` comments of different rules on
+        // one site are a real pattern (each rule names its own line).
+        for offset in 1..=3 {
+            if offset > line {
+                break;
+            }
+            if let Some(reason) = check_line(line - offset) {
+                return Some(reason);
+            }
         }
         None
     }

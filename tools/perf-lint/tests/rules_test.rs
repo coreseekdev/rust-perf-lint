@@ -761,3 +761,25 @@ fn perf012_extra_cold_callees_exempt_sink_arguments() {
         "only the non-sink format! remains, got {with_cfg:?}"
     );
 }
+
+#[test]
+fn suppression_marker_seen_up_to_three_lines_above() {
+    // Stacked expect comments of different rules above one site.
+    let src = r#"
+        struct S {
+            a: Rc<str>,
+            // perf-lint:expect(PERF004, reason = "outer rule first")
+            // perf-lint:expect(PERF001, reason = "inner rule second")
+            b: Rc<Vec<String>>,
+            // unrelated line between marker and site
+            // perf-lint:expect(PERF002, reason = "two lines of padding above")
+            c: Rc<Vec<u32>>,
+        }
+    "#;
+    let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("parse");
+    let real = diags.iter().filter(|d| !d.rule.ends_with("-SUPPRESSED")).count();
+    assert_eq!(real, 0, "stacked + 2-line-above markers must suppress, got {diags:?}");
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001-SUPPRESSED").count(), 1);
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF002-SUPPRESSED").count(), 1);
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF004-SUPPRESSED").count(), 1);
+}
