@@ -179,6 +179,7 @@ pub fn print_stats_if_env(env_name: &str) {
     }
 }
 
+#[cfg(feature = "log-big")] // the threshold only matters to the log-big eprintln
 const BIG_ALLOC_LOG_THRESHOLD: usize = 1 << 20; // 1 MiB
 
 unsafe impl GlobalAlloc for CountingAlloc {
