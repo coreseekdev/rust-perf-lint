@@ -17,10 +17,11 @@ fn catches_perf001_rc_str_and_arc_string() {
             b: Arc<str>,
             c: Rc<String>,
             d: Arc<String>,
+            e: Box<str>,
         }
     "#;
     let diags = lint_source("fixture.rs", src, Tier::Strict, false).expect("fixture should parse");
-    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001").count(), 4);
+    assert_eq!(diags.iter().filter(|d| d.rule == "PERF001").count(), 5);
     assert!(
         diags
             .iter()

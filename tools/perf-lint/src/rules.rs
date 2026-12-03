@@ -411,10 +411,17 @@ impl<'a> PerfVisitor<'a> {
             }
         }
 
-        // PERF002 / PERF005: Box<...>
+        // PERF001 / PERF002 / PERF005: Box<...>
         if outer == "Box" {
             if let Some(inner_name) = first_type_ident(type_args[0]) {
-                if inner_name == "Vec" || inner_name == "String" {
+                if inner_name == "str" && self.tier == Tier::Strict {
+                    self.emit(
+                        line,
+                        "PERF001",
+                        "`Box<str>` still pays 16B fat-ptr + per-string heap alloc + full copy on clone",
+                        "recommended: store identifiers in `perf_guard::StringArena` and pass 4-byte `perf_guard::SymId` (or borrow `&str`)",
+                    );
+                } else if inner_name == "Vec" || inner_name == "String" {
                     let hint = if inner_name == "String" {
                         "recommended: use `perf_guard::StringArena` + 4-byte `SymId`, or `String` / `&str` directly"
                     } else {
