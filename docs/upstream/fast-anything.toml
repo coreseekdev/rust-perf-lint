@@ -1,0 +1,52 @@
+# Provenance pin for knowledge inlined into this repository from fast-anything.
+#
+# docs/PERF-PLAYBOOK.md and docs/PORTING-TO-RUST.md are adapted from the
+# upstream files listed in `tracked_files`. This file is the single source of
+# truth for "which upstream revision the inlined docs reflect".
+#
+# Checked by scripts/check-upstream.sh:
+#   bash scripts/check-upstream.sh            # drift check (local checkout + remote)
+#   bash scripts/check-upstream.sh --offline  # local checkout only, no network
+#   bash scripts/check-upstream.sh --bump     # re-pin after re-reviewing upstream
+#
+# Bump `commit` / `tag` / `extracted` ONLY after re-reading the tracked files
+# upstream and refreshing the two docs to match. Drift in any tracked file is
+# a re-review trigger, not an auto-failure of the gate.
+
+[upstream]
+name = "fast-anything"
+url = "https://github.com/EL4CTEO/fast-anything"
+license = "MIT OR Apache-2.0"
+copyright = "Copyright (c) 2026 EL4CTEO and contributors"
+commit = "37d3e1692827eb116ac5af0013b2e36578bbf04a"   # v1.5.1
+tag = "v1.5.1"
+extracted = "2026-12-04"
+# Local sibling checkout used for drift diffs (overridable via FAST_ANYTHING_DIR).
+local_dir = "../fast-anything"
+
+# Upstream files the inlined docs draw on. A change to any of these between
+# the pinned commit and upstream HEAD means the docs need re-review.
+tracked_files = [
+  "skills/fast-anything/SKILL.md",       # the scan→port→verify→enable→bench loop
+  "docs/LANGUAGES.md",                   # bridge matrix + what makes a language portable
+  "src/native.rs",                       # TASK.md template, replay/verify, float compare
+  "src/backend.rs",                      # CARGO_CONFIG (target-cpu=native) + RELEASE_PROFILE
+  "src/python.rs",                       # Python TASK.md rules (PyO3)
+  "src/node.rs",                         # JS/TS TASK.md rules (napi-rs)
+  "src/ruby.rs",                         # Ruby TASK.md rules
+  "src/golang.rs",                       # Go TASK.md rules
+  "src/java.rs",                         # Java TASK.md rules
+  "src/kotlin.rs",                       # Kotlin TASK.md rules
+  "src/php.rs",                          # PHP TASK.md rules
+  "src/csharp.rs",                       # C# TASK.md rules
+  "src/powershell.rs",                   # PowerShell TASK.md rules
+  "src/cfamily.rs",                      # C / C++ TASK.md rules
+  "src/bench.rs",                        # A/A noise control, quartile verdict
+  "src/hotspot.rs",                      # WORTH_IT threshold, blockers, covered_by
+  "src/python/runner.py",                # derived edge-case taxonomy
+  "examples/fuzzy-dedupe-go/reference/port.rs",  # reference fast port (threads, DP row reuse)
+]
+
+[docs]
+perf_playbook = "docs/PERF-PLAYBOOK.md"
+porting = "docs/PORTING-TO-RUST.md"
