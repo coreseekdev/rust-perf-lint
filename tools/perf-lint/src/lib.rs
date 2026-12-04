@@ -6,8 +6,10 @@
 //! `#[allow]` detection, alias-expansion bypass resistance, accounted suppressions, scope
 //! integrity checking, and optional ratchet-baseline support.
 
+pub mod arch;
 pub mod config;
 pub mod rules;
+mod suppress;
 
 pub use config::{ProjectConfig, RulesConfig};
 

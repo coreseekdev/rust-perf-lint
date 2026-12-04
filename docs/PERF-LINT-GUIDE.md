@@ -64,6 +64,46 @@ Clippy 的 `disallowed-types` 无法匹配泛型实参，也无法感知项目�
 ```
 豁免会被**记账而非隐藏**：以 `<RULE>-SUPPRESSED` 伪条目出现在每份报告里，并进入 ratchet baseline——超过基线新增豁免同样使 gate 失败。
 
+### L2b：架构级 lint（`ARCH001`–`ARCH012`，移植自 [deslop-please](https://github.com/deterministic-machines/deslop-please)，MIT 并追加扩展）
+
+PERF001–PERF020 检查单文件内的数据形态；架构级 lint 在**整个 workspace 的模块图**上检查结构问题。提取器（`syn`，逐文件纯函数 `FileSummary`）→ 解析器（模块树 / 符号 / 导入 / 局部类型传播 / wrapper 检测 / 逃逸标记）→ 图（thing/use/Tarjan 环）→ 十二条规则。诊断走与 PERF 规则相同的 `perf-lint:expect(ARCH…, reason = "…")` 记账豁免、baseline 棘轮与 suppression index 机制。判定阈值遵循 Miller 1956：读者一次能记住 **7** 个东西（`HELD_IN_MIND`）。
+
+| 规则 | 拦截模式 | 正确替代 |
+|---|---|---|
+| `ARCH001` | **同级模块互相引用成环**（`socket` 用 `kinds`，`kinds` 又用 `socket`），没有可读的顺序。跨 crate 与父/子引用不算；`impl` 写在哪个模块就计在哪个模块 | 决定谁在哪一层：把共享项下移一层，或拆分模块，使存在阅读顺序 |
+| `ARCH002` | **things（类型/自由函数/常量）互相知道对方成环**，且环写在 >1 个模块，或成员 >7 个（单模块内 2 个成员的小环不报——那是一次能记住的量） | 拆掉一边：移动成员、反转依赖方向，或合并模块 |
+| `ARCH003` | **字段泄漏**：外部代码在操作某类型的字段（写入、`&mut`、调用会深入的方法），而该类型本应守护字段（它有方法在用自己的字段、且至少有 1 个字段未暴露）。只拷贝值的读取（`let n = queue.limit`）与按值 getter 不算泄漏；经过 `&mut` 借出的 wrapper（如 `items_mut()`）会计入并点名（"through `RunQueue::items_mut`"） | 整体修复泄漏：给类型提供干活的方法，把字段藏在这个窄接口后面，不要一处一处补 |
+| `ARCH004` | **浅模块**：crate 或含子模块的模块，对外展示 >7 个函数且隐藏的 ≤ 展示的。自由函数按它知道的类型归组（`fn f(s: &Store)` 计入 `Store` 的展示清单） | 让模块变深：把功能收进接口之内或拆分，使隐藏的多于展示的 |
+| `ARCH005` | **宽目录**：一个目录下源文件 + 含源文件的子目录超过 15 个成员——清单靠搜索而不是靠读，文件想要按主题分目录。定位在该目录的 `mod.rs`/`lib.rs`/`main.rs` 或旁边的 `<dir>.rs` | 按文件的主题分命名子目录 |
+| `ARCH006` | **长文件**：单文件超过 2000 行（空行注释都算，测试代码同样算）——文件里藏着想要独立成文件的部分 | 把内聚的小节抽成独立模块 |
+| `ARCH007` | **测试用真实时钟**：`std::thread::{sleep, sleep_ms, park_timeout}`、`std::time::{Instant, SystemTime}::now`、`tokio::time::{sleep, sleep_until, interval, interval_at, Instant::now}`、`async_std::task::sleep`、`chrono::{Utc, Local}::now`——睡一会儿等事情发生，过得慢还 flaky；读时钟每次跑测的东西都不一样。豁免：`tokio::time::pause`/`advance` 或 `#[tokio::test(start_paused = true)]` 覆盖的范围、`sleep(0)`（只是让出）、benchmark；`tokio::time::timeout` 故意不报（它只是给等待设上限） | 测试在等什么就等什么（channel、join handle、barrier），或把时钟传进去让测试自己拨 |
+| `ARCH008` | **过宽的 `pub`**（仅 binary crate）：整个 crate 没人用的 `pub` 项，或只有本模块子树在用的 `pub` 项。lib crate 不查——它的 `pub` 可能服务 linter 看不见的外部消费者。方法、字段、变体不查；`fn main` 豁免；类型的方法/变体被外部使用视为类型被外部使用 | 去掉 `pub`：Rust 项默认对所在模块及子代可见，已经覆盖所有使用点；没人用就顺手删掉 |
+| `ARCH009` | **hub 模块**：模块的代码直接知道 >7 个外部模块。用自己的子树或祖先不算（子系统内部）；crate 根豁免（组合根，接线是它的工作） | 把使用归组到更窄的模块后面，或按各部分实际需要拆开 |
+| `ARCH010` | **impl 碎片化**：类型的 inherent 方法写在它的 home 子树之外（总数 ≥2 且至少 1 个在外）。trait impl 与测试代码不算 | `impl` 块放回类型旁边，或把类型搬过去——散落的 impl 让人无法在一处读完类型的接口 |
+| `ARCH011` | **层级违规**（需配置 opt-in）：下层模块引用上层模块。模块的层 = 它在层名单里的最外层祖先（crate 名也算）；同层与向下引用放行 | 把共享项下移、反转依赖方向，或重新归层 |
+| `ARCH012` | **嵌套过深**：模块在 crate 下嵌套超过 4 层——读者得先把整条路径装进脑子，任何文件才有意义。只报每条过深链最深处的模块 | 拍平：合并近空的层级，或把叶子模块往上提 |
+
+逐条开关（默认全开）：
+```toml
+[rules.arch]
+module_cycle = true       # ARCH001
+tangle = true             # ARCH002
+field_leak = true         # ARCH003
+shallow_module = true     # ARCH004
+wide_directory = true     # ARCH005
+long_file = true          # ARCH006
+time_in_test = true       # ARCH007
+unused_pub = true         # ARCH008
+hub_module = true         # ARCH009
+impl_fragmentation = true # ARCH010
+layer_violation = true    # ARCH011（还需 layers 名单才激活）
+deep_nesting = true       # ARCH012
+# ARCH011 的分层名单，从高到低；空名单 = 该规则关闭
+layers = ["app", "domain", "infra"]
+```
+
+实现要点（误报防线）：`pub` 字段与作用域内出现不可解析外部访问的字段标记为 `may_escape`（仍可被报泄漏，但不计为"守护住的字段"，全 `pub` 类型不会触发 ARCH003）；局部变量即使类型不可解析也会遮蔽模块级符号；`#[cfg(test)]` 与 `tests/` 目录不参与环与泄漏（`--include-tests` 除外）；ARCH007 的时钟调用按 import 解析到完整路径后查表（`use std::thread` 后写 `thread::sleep` 也命中），假时钟按声明范围豁免；ARCH008 只限 binary crate 以避开 lib 的不可见外部消费者。已知残留：宏展开内的引用不可见；不可解析的接收者方法调用按保守逃逸处理。
+
 ### L2.5：防糊弄门禁（gate 反规避设计）
 
 目标是让"绕过校验"的收益归零。威胁模型与对应机制：
@@ -115,7 +155,7 @@ bash /opt/rust-perf-lint/scripts/perf-lint.sh \
 ## 3. 使用方式
 
 ```bash
-# 1. 运行工具自身全套红绿验证（L1 正反夹具 + L2 全规则单测 + L3 布局与 Arena 单测）
+# 1. 运行工具自身全套红绿验证（L1 正反夹具 + L2 全规则与 L2b 架构 lint 单测 + L3 布局与 Arena 单测）
 bash judge/gates/perf-lint.sh --self-test
 
 # 2. 审计模式（扫描现状并按规则/crate 汇总，退出码 0；适合重构期摸底）
@@ -166,7 +206,7 @@ Go/Java/C#/JS 函数搬进 Rust、按录制调用回放验证，见 [PORTING-TO-
 ## 5. 后续演进（TBD，暂不落地）
 
 - **Dylint（`rustc_middle::ty::Ty` 编译器插件自定义 Lint）— TBD**：
-  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF020`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
+  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF020`）+ L2b（模块图架构 lint `ARCH001`–`ARCH012`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
   - **未来解锁能力**：若后续需要按真实编译期 `size_of::<T>()` 拦截任意自定义小结构体的 `Box<SmallStruct>`，或按 trait 自动约束所有实现满足 `align_of::<T>() >= 64`，再引入 Dylint 作为 L2-B 补强层。
 - **L4 运行期分配预算门禁（Allocation Budget Gate）— TBD**：
   - 将 `specs/PERFARCH-2026-12.md` 的 `#[global_allocator]` 计数探针固化到 `judge/gates/`，对 `expr100k`、`ensloop`、`list160k_int`、`oo1000` 等核心负载设 `allocs/op` 红线，在 OO 与值表示重构收敛后确立基线。

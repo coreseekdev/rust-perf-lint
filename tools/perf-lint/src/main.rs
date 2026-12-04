@@ -286,6 +286,9 @@ fn main() -> ExitCode {
     }
 
     let mut all_diags: Vec<Diagnostic> = Vec::new();
+    // Architecture lints see the whole module graph of these roots, so they
+    // run once after the per-file passes, over the same set.
+    let mut arch_roots: Vec<PathBuf> = Vec::new();
     let scan_result: Result<(), String> = (|| {
         if !explicit_paths.is_empty() {
             let t = match tier_arg {
@@ -299,6 +302,7 @@ fn main() -> ExitCode {
                 include_tests,
                 &cfg.rules,
             )?);
+            arch_roots.extend(explicit_paths.iter().cloned());
         } else {
             if matches!(tier_arg, TierArg::Strict | TierArg::All) {
                 let roots: Vec<PathBuf> = if !cfg.tiers.strict.is_empty() {
@@ -318,6 +322,7 @@ fn main() -> ExitCode {
                     include_tests,
                     &cfg.rules,
                 )?);
+                arch_roots.extend(roots);
             }
             if matches!(tier_arg, TierArg::Relaxed | TierArg::All) && !cfg.tiers.relaxed.is_empty()
             {
@@ -334,6 +339,7 @@ fn main() -> ExitCode {
                     include_tests,
                     &cfg.rules,
                 )?);
+                arch_roots.extend(roots);
             }
         }
         Ok(())
@@ -342,6 +348,20 @@ fn main() -> ExitCode {
     if let Err(err) = scan_result {
         eprintln!("perf-lint error: {err}");
         return ExitCode::from(2);
+    }
+
+    // L2b: architecture-level lints (ARCH001..ARCH004, ported from
+    // deslop-please) over the whole-workspace module graph. Diagnostics feed
+    // the same ratchet baseline and suppression-index machinery as PERF rules.
+    if !arch_roots.is_empty() {
+        match perf_lint::arch::lint_paths(&workspace, &arch_roots, &cfg.rules.arch, include_tests)
+        {
+            Ok(mut arch_diags) => all_diags.append(&mut arch_diags),
+            Err(err) => {
+                eprintln!("perf-lint error: {err}");
+                return ExitCode::from(2);
+            }
+        }
     }
 
     if write_baseline_path.is_some() || write_suppressions_path.is_some() {

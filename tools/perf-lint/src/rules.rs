@@ -158,66 +158,7 @@ impl<'a> PerfVisitor<'a> {
     /// the `<RULE>-SUPPRESSED` pseudo-finding (and the suppression index)
     /// carries the audit rationale.
     fn suppression_reason(&self, line: usize, rule: &str) -> Option<String> {
-        let check_line = |idx: usize| -> Option<String> {
-            let text = self.lines.get(idx)?;
-            let marker = text
-                .find("perf-lint:expect(")
-                .map(|pos| &text[pos + "perf-lint:expect(".len()..])
-                .or_else(|| {
-                    text.find("rtcl-lint:expect(")
-                        .map(|pos| &text[pos + "rtcl-lint:expect(".len()..])
-                })?;
-            // Rule names never contain commas and always lead the marker;
-            // the reason is the quoted string after `reason = "` — located
-            // independently of any `)` inside the reason text.
-            let has_rule = marker.split(',').next().is_some_and(|r| r.trim() == rule);
-            if !has_rule {
-                return None;
-            }
-            let pos = marker.find("reason = \"")?;
-            let tail = &marker[pos + "reason = \"".len()..];
-            let reason = tail.split('"').next().unwrap_or("");
-            if reason.is_empty() {
-                return None;
-            }
-            Some(reason.to_string())
-        };
-
-        if line == 0 {
-            return None;
-        }
-        // The marker lives on the flagged line itself (trailing comment) or
-        // in the contiguous comment block immediately above it (the site's
-        // own leading comment lines): walk up over comment-only lines and
-        // stop at the first code line. This supports stacked
-        // `perf-lint:expect` comments of different rules on one site while
-        // preventing a marker for site X from suppressing the unrelated site
-        // Y a couple of lines below it (a bare "within N lines above" window
-        // bleeds across dense struct fields — each marker would also
-        // suppress the neighbours, silently deflating the ratchet baseline).
-        // `lines` is 0-based: the flagged line's own index is `line - 1`.
-        if let Some(reason) = check_line(line - 1) {
-            return Some(reason);
-        }
-        if line >= 2 {
-            let mut idx = line - 2; // 0-based index of the line directly above
-            loop {
-                let Some(text) = self.lines.get(idx) else {
-                    break;
-                };
-                if !text.trim_start().starts_with("//") {
-                    break;
-                }
-                if let Some(reason) = check_line(idx) {
-                    return Some(reason);
-                }
-                if idx == 0 {
-                    break;
-                }
-                idx -= 1;
-            }
-        }
-        None
+        crate::suppress::suppression_reason(self.lines, line, rule)
     }
 
     fn emit(&mut self, line: usize, rule: &str, message: impl Into<String>, help: impl Into<String>) {

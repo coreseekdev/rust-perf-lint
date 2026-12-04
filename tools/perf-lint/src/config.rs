@@ -72,6 +72,12 @@ pub struct RulesConfig {
     /// exits).
     #[serde(default)]
     pub extra_cold_callees: Vec<String>,
+    /// Architecture-level lints (`ARCH001..ARCH012`) over the whole-workspace
+    /// module graph, ported from deslop-please. Each lint is on by default
+    /// and can be disabled individually under `[rules.arch]`; `layers`
+    /// additionally configures `ARCH011`'s ordered layer names.
+    #[serde(default)]
+    pub arch: crate::arch::ArchConfig,
 }
 
 fn default_inline_always_max_lines() -> usize {
@@ -84,6 +90,7 @@ impl Default for RulesConfig {
             extra_small_types: Vec::new(),
             inline_always_max_lines: DEFAULT_INLINE_ALWAYS_MAX_LINES,
             extra_cold_callees: Vec::new(),
+            arch: crate::arch::ArchConfig::default(),
         }
     }
 }
