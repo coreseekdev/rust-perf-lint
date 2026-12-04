@@ -341,7 +341,7 @@ if [[ $SELF_TEST -eq 1 ]]; then
     echo "=== [SELF-TEST] L1 (negative): strict Clippy rejects synthetic anti-patterns ==="
     run_clippy_negative_fixture
 
-    echo "=== [SELF-TEST] L2: perf-lint AST linter tests (PERF001..PERF019 + alias evasion + suppression ratchet + scope check + config + ratchet) ==="
+    echo "=== [SELF-TEST] L2: perf-lint AST linter tests (PERF001..PERF020 + alias evasion + suppression ratchet + scope check + config + ratchet) ==="
     cargo test --manifest-path "$LINT_ROOT/Cargo.toml" -p perf-lint "${OFFLINE_FLAG[@]}"
 
     echo "=== [SELF-TEST] ALL PASSED ==="

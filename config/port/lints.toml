@@ -1,0 +1,32 @@
+# [lints.clippy] snippet for BYTE-FIDELITY PORT crates — crates whose job is
+# to reproduce another language's exact semantics (fast-anything-style ports:
+# a Go/Java/C#/JS function re-implemented in Rust and replayed against
+# recorded calls). Paste into the port crate's own Cargo.toml as [lints.clippy].
+#
+# Rationale (docs/PORTING-TO-RUST.md §2, distilled from EL4CTEO/fast-anything,
+# MIT OR Apache-2.0):
+#   * Silent `as` casts are the #1 way a port drifts from the source language's
+#     integer semantics (Go/Java `int` wrapping, `size_t` widths, sign flips).
+#     The three cast lints force every narrowing/wrapping/sign-changing cast
+#     to be a conscious `wrapping_*` / `try_into` / `#[expect]` decision.
+#   * Float equality on ports must be deliberate: NaN only matches NaN and
+#     -0.0 != +0.0 under sign-sensitive replay (verify's 1e-9 scaled compare).
+#   * `suboptimal_flops` is ALLOWED here, not denied: its suggested FMA
+#     contraction reassociates float operations, which changes results — a
+#     port must keep the source's operation order. (This is the documented
+#     `strict_excluded_lints` precedent; the workspace-level workspace-lints.toml
+#     keeps it `deny` for non-port crates.) Remove the `allow` when the crate
+#     does NOT inherit `[lints] workspace = true`, since there is nothing to
+#     override then.
+#
+# Tuning: all four denies accept `#[expect(..., reason = "...")]` at legitimate
+# sites (sentinel equality, deliberate truncation) — suppression stays audited.
+
+[lints.clippy]
+cast_possible_truncation = { level = "deny", priority = 1 }
+cast_possible_wrap = { level = "deny", priority = 1 }
+cast_sign_loss = { level = "deny", priority = 1 }
+float_cmp = { level = "deny", priority = 1 }
+suboptimal_flops = { level = "allow", priority = 1 } # FMA rewrites change float results; ports keep source op order
+# imprecise_flops (nursery, nightly-only): allow for the same reason when the
+# host toolchain enables it workspace-wide.

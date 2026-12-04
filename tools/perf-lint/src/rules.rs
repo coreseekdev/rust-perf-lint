@@ -1,4 +1,4 @@
-//! AST rule visitors implementing `PERF001`..=`PERF019`.
+//! AST rule visitors implementing `PERF001`..=`PERF020`.
 //!
 //! Bypass resistance is built into the matcher design:
 //! - The whole heap-string class (`{Rc,Arc,Box} x {str,String}`) shares ONE
@@ -1020,6 +1020,21 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
             );
         }
 
+        // PERF020 (turbofish form): `.sum::<f32|f64>()` — the empty-iterator
+        // result is `-0.0` (std's float `Sum` identity), not `0.0`.
+        if method == "sum" && node.args.is_empty() {
+            if let Some(float_ty) = turbofish_float_type(node) {
+                self.emit(
+                    line,
+                    "PERF020",
+                    format!(
+                        "`.sum::<{float_ty}>()` of an empty iterator yields `-0.0` (std's float `Sum` identity), not `0.0` — it prints as `-0` and fails sign-sensitive comparisons"
+                    ),
+                    "use `.fold(0.0, |a, x| a + x)` when empty must mean `+0.0` (e.g. porting Python/JavaScript `sum` semantics — docs/PORTING-TO-RUST.md §2.3)",
+                );
+            }
+        }
+
         let enters_cold_sink = self
             .rules_cfg
             .extra_cold_callees
@@ -1037,6 +1052,42 @@ impl<'ast, 'a> Visit<'ast> for PerfVisitor<'a> {
         } else {
             visit::visit_expr_method_call(self, node);
         }
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        // PERF020 (ascribed form): `let x: f32|f64 = ....sum();` — the
+        // ascription pins `Iterator::sum`'s output type, so the items are
+        // floats and the empty-iterator `-0.0` trap applies. Sites with a
+        // turbofish are left to the method-call form (no double report).
+        if let syn::Pat::Type(pat_ty) = &node.pat {
+            let ty = pat_ty.ty.as_ref();
+            if is_float_type(ty) {
+                if let Some(init) = &node.init {
+                    let mut expr = init.expr.as_ref();
+                    loop {
+                        match expr {
+                            Expr::Paren(p) => expr = p.expr.as_ref(),
+                            Expr::Group(g) => expr = g.expr.as_ref(),
+                            _ => break,
+                        }
+                    }
+                    if let Expr::MethodCall(mc) = expr {
+                        if mc.method == "sum" && mc.args.is_empty() && mc.turbofish.is_none() {
+                            let ty_name = first_type_ident(ty).unwrap_or_else(|| "f64".to_string());
+                            self.emit(
+                                mc.method.span().start().line,
+                                "PERF020",
+                                format!(
+                                    "`let ...: {ty_name} = ....sum()` — `.sum()` of an empty iterator yields `-0.0` (std's float `Sum` identity), not `0.0`"
+                                ),
+                                "use `.fold(0.0, |a, x| a + x)` when empty must mean `+0.0` (e.g. porting Python/JavaScript `sum` semantics — docs/PORTING-TO-RUST.md §2.3)",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        visit::visit_local(self, node);
     }
 
     fn visit_expr_binary(&mut self, node: &'ast ExprBinary) {
@@ -1367,6 +1418,22 @@ fn turbofish_is_vec_char(mc: &syn::ExprMethodCall) -> bool {
             }
         }
         false
+    })
+}
+
+/// A bare `f32` / `f64` type path (PERF020).
+fn is_float_type(ty: &Type) -> bool {
+    matches!(first_type_ident(ty).as_deref(), Some("f32" | "f64"))
+}
+
+/// PERF020 turbofish form: `sum::<f32|f64>()` pins `Iterator::sum`'s output
+/// type `S`, and `S: Sum<Item>` then forces the items to be floats too — so
+/// the empty-iterator `-0.0` trap applies without needing type inference.
+fn turbofish_float_type(mc: &syn::ExprMethodCall) -> Option<String> {
+    let tf = mc.turbofish.as_ref()?;
+    tf.args.iter().find_map(|arg| match arg {
+        GenericArgument::Type(t) if is_float_type(t) => first_type_ident(t),
+        _ => None,
     })
 }
 

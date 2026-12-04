@@ -1,4 +1,4 @@
-//! Project-agnostic AST-based high-performance Rust linter (`PERF001`..=`PERF019`).
+//! Project-agnostic AST-based high-performance Rust linter (`PERF001`..=`PERF020`).
 //!
 //! Complements Clippy's `disallowed-types` (which cannot match generic arguments such as
 //! `Rc<str>`, `Rc<Vec<T>>`, `Vec<Box<T>>`, or `HashMap<String, V>`) with exact `syn` AST

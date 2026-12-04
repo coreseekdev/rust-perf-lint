@@ -393,6 +393,59 @@ fn catches_perf017_allocating_case_comparison() {
 }
 
 #[test]
+fn catches_perf020_float_sum_empty_iterator_trap() {
+    // std's float `Sum` uses -0.0 as the identity, so an empty iterator sums
+    // to -0.0 — a port-fidelity trap (docs/PORTING-TO-RUST.md §2.3). Two
+    // syntactically grounded forms are covered without type inference.
+    let src = r#"
+        fn turbofish(xs: &[f64], ys: &[f32]) -> f64 {
+            let a = xs.iter().sum::<f64>();
+            let b = ys.iter().sum::<f32>();
+            a + b as f64
+        }
+        fn ascribed(xs: &[f64], ys: &[f32]) -> f64 {
+            let a: f64 = xs.iter().sum();
+            let b: f32 = (ys.iter().sum());
+            a + b as f64
+        }
+        fn ok_untyped(xs: &[f64]) -> f64 {
+            let a = xs.iter().sum(); // no ascription, no turbofish: not decidable from syntax
+            a
+        }
+        fn ok_ints(xs: &[i64]) -> i64 {
+            let a = xs.iter().sum::<i64>();
+            let b: i64 = xs.iter().sum();
+            a + b
+        }
+        struct Wrap(Vec<f64>);
+        impl Wrap {
+            fn sum(&self, _scale: f64) -> f64 { 0.0 }
+        }
+        fn ok_custom(w: &Wrap) -> f64 {
+            w.sum(2.0) // inherent method with args: not Iterator::sum
+        }
+    "#;
+    let rules = rules_of(src, Tier::Strict);
+    assert_eq!(
+        rules.iter().filter(|r| r.as_str() == "PERF020").count(),
+        4,
+        "two turbofish + two ascribed forms, nothing else: {rules:?}"
+    );
+}
+
+#[test]
+fn perf020_turbofish_and_ascription_do_not_double_report() {
+    let src = r#"
+        fn both(xs: &[f64]) -> f64 {
+            let a: f64 = xs.iter().sum::<f64>();
+            a
+        }
+    "#;
+    let rules = rules_of(src, Tier::Relaxed);
+    assert_eq!(rules.iter().filter(|r| r.as_str() == "PERF020").count(), 1);
+}
+
+#[test]
 fn catches_perf018_large_inline_always_allows_small() {
     let src = r#"
         #[inline(always)]

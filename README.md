@@ -7,7 +7,7 @@ binary that wants its allocation and hot-path story told）:
 | Layer | Component | Purpose |
 |---|---|---|
 | **L1** | `config/{strict,relaxed}/clippy.toml` + `config/workspace-lints.toml` | Native Clippy enforcement: bans `Rc`/`Arc`/`RefCell`/SipHash `HashMap`/`LinkedList`/`Box::leak`/`BufRead::lines`/`dbg!`/`eprintln!`, enforces `result_large_err` (64B), `assigning_clones`, `trivially_copy_pass_by_ref` (16B), `format_push_string`, `redundant_clone`, `vec_box`, and `#[expect(..., reason = "...")]` anti-bypass. |
-| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF019` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted (plus an auditable suppression index), and the gate checks config scope/tamper. Built-in ratchet baseline engine. |
+| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF020` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted (plus an auditable suppression index), and the gate checks config scope/tamper. Built-in ratchet baseline engine. |
 | **L3** | `crates/perf-guard` (`#![no_std]` + `alloc`, 0 deps) | Compile-time `assert_cache_line_aligned!`, `assert_cache_line_packed!`, `assert_stack_object!`, `CacheLineAligned<T>`, and drop-freed `DenseArena<T>`, `PoolArena<T>`, `StringArena` (4-byte `SymId` / `Handle<T>`). |
 | **L4** | `scripts/type-size-audit.sh` | Nightly `-Zprint-type-sizes` Top-N size, cache-line count, and padding audit. |
 | **L5** | `scripts/flamegraph.sh` + `scripts/perf-compare.sh` + `crates/alloc-probe` + `docs/PROFILING.md` | Profiling: CPU flamegraph harness (perf → gdb SIGABRT adaptive channels, generic command, `PERF_CALL_GRAPH`/`PERF_FREQ` knobs), interleaved A/B wall-time comparison harness (min-of-N, taskset pinning, append-only baseline — the audited graphviz-rs T9 gate protocol), drop-in counting global allocator (alloc/dealloc/realloc counts+bytes, live/peak, size-bucket histogram, section deltas), jemalloc heap-profiling recipe. |
@@ -17,7 +17,7 @@ binary that wants its allocation and hot-path story told）:
 | Layer | Component | Purpose |
 |---|---|---|
 | **L1** | `config/{strict,relaxed}/clippy.toml` + `config/workspace-lints.toml` | Native Clippy enforcement: bans `Rc`/`Arc`/`RefCell`/SipHash `HashMap`/`LinkedList`/`Box::leak`/`BufRead::lines`/`dbg!`/`eprintln!`, enforces `result_large_err` (64B), `assigning_clones`, `trivially_copy_pass_by_ref` (16B), `format_push_string`, `redundant_clone`, `vec_box`, and `#[expect(..., reason = "...")]` anti-bypass. |
-| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF019` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted, and the gate checks config scope/tamper. Covers: `Rc<str>`, double indirection, `Rc<RefCell>`, scattered `Vec<Box>`/`Map<_,Rc>` (use Arena), `Box<SmallType>` (keep on stack), `Map<String,_>`, hot-loop regex/stdio/format traps, throwaway lookup allocs, `Vec::remove(0)`, allocating `sort_by_key`, UTF-8 `Vec<char>`/`chars().nth()`, case-folding comparisons, large `#[inline(always)]`, and `@hot-layout` cache-line tags. Built-in ratchet baseline engine. |
+| **L2** | `tools/perf-lint` (`syn` AST CLI) | Enforces `PERF001`–`PERF020` with bypass resistance: the whole heap-string class `{Rc,Arc,Box} x {str,String}` shares one rule id (type swaps cannot reduce counts), `type` aliases and import renames are expanded before matching, suppressions are accounted and ratcheted, and the gate checks config scope/tamper. Covers: `Rc<str>`, double indirection, `Rc<RefCell>`, scattered `Vec<Box>`/`Map<_,Rc>` (use Arena), `Box<SmallType>` (keep on stack), `Map<String,_>`, hot-loop regex/stdio/format traps, throwaway lookup allocs, `Vec::remove(0)`, allocating `sort_by_key`, UTF-8 `Vec<char>`/`chars().nth()`, case-folding comparisons, large `#[inline(always)]`, float `.sum()` empty-iterator `-0.0` trap, and `@hot-layout` cache-line tags. Built-in ratchet baseline engine. |
 | **L3** | `crates/perf-guard` (`#![no_std]` + `alloc`, 0 deps) | Compile-time `assert_cache_line_aligned!`, `assert_cache_line_packed!`, `assert_stack_object!`, `CacheLineAligned<T>`, and drop-freed `DenseArena<T>`, `PoolArena<T>`, `StringArena` (4-byte `SymId` / `Handle<T>`). |
 | **L4** | `scripts/type-size-audit.sh` | Nightly `-Zprint-type-sizes` Top-N size, cache-line count, and padding audit. |
 
@@ -113,3 +113,9 @@ binary that wants its allocation and hot-path story told）:
    ```
 
 See [docs/PERF-LINT-GUIDE.md](docs/PERF-LINT-GUIDE.md) for the complete rule catalog, migration recipes, and TBD roadmap (Dylint / allocation budget gate).
+
+## Playbooks (inlined knowledge, with upstream drift checks)
+
+- [docs/PERF-PLAYBOOK.md](docs/PERF-PLAYBOOK.md) — 热路径写法与测量方法学（构建配置、分配纪律、min-of-N / A/A 噪声带），提炼自 [fast-anything](https://github.com/EL4CTEO/fast-anything)（MIT OR Apache-2.0，credit 与 pin 见文档头部）。
+- [docs/PORTING-TO-RUST.md](docs/PORTING-TO-RUST.md) — 把其他语言的热点纯函数移植到 Rust：候选筛选、逐语言语义陷阱对照表、真实调用回放验证协议、可逆换入。
+- `bash scripts/check-upstream.sh` — 检查 fast-anything 上游是否漂移（pin: `docs/upstream/fast-anything.toml`）。

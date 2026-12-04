@@ -56,6 +56,7 @@ Clippy 的 `disallowed-types` 无法匹配泛型实参，也无法感知项目�
 | `PERF017` | `.to_lowercase() == ...` / `.to_ascii_uppercase() != ...` 仅为比较做堆分配 | 改用零分配 `.eq_ignore_ascii_case(...)` 或预归一化一次 |
 | `PERF018` | 超过 25 行的大函数标注 `#[inline(always)]`（撑大 i-cache 与 wasm 576KiB shadow stack） | 改用 `#[inline]` 或把慢路径拆为 `#[cold] #[inline(never)]` |
 | `PERF019` | `type` 别名解析到堆字符串等价类（含别名链），文件内所有模块（含 `#[cfg(test)]`）的别名与 `use ... as` 重命名导入均会被展开回原类型后再匹配 | 别名不是豁免手段：直接按 `PERF001` 建议整改 |
+| `PERF020` | 浮点 `.sum()` 空迭代器陷阱：`.sum::<f32|f64>()`（turbofish 形态）与 `let x: f32\|f64 = ….sum();`（类型标注形态）——std 的浮点 `Sum` 以 `-0.0` 为幺元，空迭代器求和得 `-0.0`，打印为 `-0` 且过不了符号敏感比较（移植保真陷阱，见 [PORTING-TO-RUST.md](PORTING-TO-RUST.md) §2.3；无类型标注也无 turbofish 的裸 `.sum()` 无法从语法判型，不在覆盖范围） | 改用 `.fold(0.0, \|a, x\| a + x)`，空输入即 `+0.0`（对齐 Python/JavaScript `sum` 语义） |
 
 行内结构化豁免（仅在确有必要时使用，必须带非空 `reason`）：
 ```rust
@@ -132,25 +133,43 @@ bash judge/gates/perf-lint.sh --mode enforce --tier strict --baseline judge/gate
 bash judge/gates/type-size-audit.sh rtcl-vm 30
 ```
 
+### 3.1 字节保真移植（port）crate 配方
+
+当一个 crate 的职责是**精确复现另一门语言的语义**（fast-anything 式移植：
+Go/Java/C#/JS 函数搬进 Rust、按录制调用回放验证，见 [PORTING-TO-RUST.md](PORTING-TO-RUST.md)），通用性能纪律要加三条移植专用调整：
+
+1. **tier 归类**：`perf-lint.toml [tiers]` 里照常归 `strict`（移植体就是热路径，全部 L1/L2 规则适用；`PERF020` 的浮点 `.sum()` 空迭代器 `-0.0` 陷阱即为此类 crate 设计）。
+2. **豁免 flops 类 lint**（门禁 flag list 层面，tier 级 policy）：FMA 合并会重排浮点运算、改变结果，而移植必须保持源语言的运算顺序。在 `perf-lint.toml` 写明裁决理由：
+   ```toml
+   [clippy]
+   # byte-fidelity ports: FMA contraction reassociates float ops and changes
+   # results — ports keep the source's operation order (PORTING-TO-RUST §2.3)
+   strict_excluded_lints = ["clippy::suboptimal_flops"]
+   ```
+   （若宿主机在 nightly 上还开了 nursery 的 `clippy::imprecise_flops`，同理一并豁免。）
+3. **crate 级 `[lints.clippy]` 补强**：把 [`config/port/lints.toml`](../config/port/lints.toml) 粘贴进移植 crate 自己的 `Cargo.toml` —— `cast_possible_truncation` / `cast_possible_wrap` / `cast_sign_loss` / `float_cmp` 四条 deny（`as` 截断、回绕、符号翻转、浮点裸 `==` 是移植语义漂移的前四大来源），外加 `suboptimal_flops = allow` 覆盖 workspace 继承。合法点（哨兵判等、有意截断）用 `#[expect(..., reason = "...")]` 留存审计。
+
 ---
 
 ## 4. 静态 Lint 之外的高性能 Rust 实践清单（架构 / 剖析期）
 
-以下实践依赖运行期画像或编译器优化判断，无法无误报静态封死，应在 code review 与性能调优时配合落实：
+以下实践依赖运行期画像或编译器优化判断，无法无误报静态封死，应在 code review 与性能调优时配合落实（另见姊妹篇 [PERF-PLAYBOOK.md](PERF-PLAYBOOK.md)：摘自 fast-anything 的热路径写法与测量方法学，以及 [PORTING-TO-RUST.md](PORTING-TO-RUST.md)：把其他语言热点函数搬进 Rust 的语义陷阱表与验证协议）：
 
 1. **迭代器与边界检查消除**：优先使用迭代器与 `slice::chunks_exact`（而非 `chunks`），循环前先将 `Vec` 切片化（`let s = &v[..n]`）或在循环外加 `assert!(idx < s.len())` 帮 LLVM 消除每次边界检查；自定义迭代器务必实现 `size_hint` / `ExactSizeIterator`。
 2. **缓冲复用与容量预留**：循环前预分配 `Vec::with_capacity` / `String::with_capacity`，复用已有集合时优先 `dst.clone_from(&src)` 与 `.clear()`；函数优先收 `&mut Vec<T>` 填充或返回 `impl Iterator` 而非每层新分配 `Vec`。
 3. **热/冷路径分离（Outlining）**：将错误处理、罕见回退分支抽离为 `#[cold] #[inline(never)]` 函数，避免撑大热循环指令缓存（i-cache）与挤占寄存器。
 4. **排序与 I/O**：不要求稳定性时优先 `sort_unstable` / `sort_unstable_by`（免辅助堆缓冲）；大批量文件/网络读写必包 `BufReader` / `BufWriter` 并显式 `flush()`；纯 ASCII/二进制按行读用 `BufRead::read_until` 跳过 UTF-8 校验。
-5. **分配器与编译配置**：Release 保持 `lto = true` + `codegen-units = 1` + `panic = "abort"`；用分配计数探针 / DHAT / `judge/gates/type-size-audit.sh` 周期性核验热点分配与结构体体积。
+5. **分配器与编译配置**：对外发布的 Release 保持 `lto = true` + `codegen-units = 1` + `panic = "abort"`；但**迭代调优期**的独立热点 crate 反过来（`opt-level = 3` + `lto = false`，重编译快 4–9×），以及 `target-cpu=native` 仅限本机重建、不外发的产物——两阶段配置分离的依据见 [PERF-PLAYBOOK.md](PERF-PLAYBOOK.md) §1。用分配计数探针 / DHAT / `judge/gates/type-size-audit.sh` 周期性核验热点分配与结构体体积。
 
 ---
 
 ## 5. 后续演进（TBD，暂不落地）
 
 - **Dylint（`rustc_middle::ty::Ty` 编译器插件自定义 Lint）— TBD**：
-  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF019`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
+  - **暂缓原因**：Dylint 强绑定特定 `nightly` 工具链版本，每次升级 Rust 工具链都需重编动态库，维护成本高；且当前 L1（`disallowed-types` 一刀切封禁 `Rc`/`Arc`/`RefCell`/`SipHash`）+ L2（`syn` AST `PERF001`–`PERF020`）+ L3（编译期布局断言）在 stable 上已覆盖绝大部分场景。
   - **未来解锁能力**：若后续需要按真实编译期 `size_of::<T>()` 拦截任意自定义小结构体的 `Box<SmallStruct>`，或按 trait 自动约束所有实现满足 `align_of::<T>() >= 64`，再引入 Dylint 作为 L2-B 补强层。
 - **L4 运行期分配预算门禁（Allocation Budget Gate）— TBD**：
   - 将 `specs/PERFARCH-2026-12.md` 的 `#[global_allocator]` 计数探针固化到 `judge/gates/`，对 `expr100k`、`ensloop`、`list160k_int`、`oo1000` 等核心负载设 `allocs/op` 红线，在 OO 与值表示重构收敛后确立基线。
+- **perf-compare.sh A/A 噪声带判定（Noise-Band Verdict）— TBD**：
+  - 现脚本已做交错 A/B 与 min-of-N；fast-anything `bench.rs` 更进一步加了 **A/A 对照组**（original vs original 轮转，漂移均匀落两侧）与**四分位噪声带 verdict**：仅当变化的中段四分位区间（Q1–Q3）完全越出 A/A 噪声带才判 faster/slower，否则判 `Noise`（见 [PERF-PLAYBOOK.md](PERF-PLAYBOOK.md) §4）。可演进为 `--aa` 控制组 + 报告输出 verdict 字段，避免把噪声报成加速。
 
